@@ -97,7 +97,13 @@ class MongoEnumerator implements Enumerator<Object> {
   /** Returns a function that projects a single field. */
   static Function1<Document, Object> singletonGetter(final String fieldName,
       final Class fieldClass) {
-    return a0 -> convert(fieldName, a0.get(fieldName), fieldClass);
+    return a0 -> {
+      if ("_MAP".equals(fieldName) && !a0.containsKey("_MAP")) {
+        // Raw documents are exposed through the single pseudo-column "_MAP".
+        return a0;
+      }
+      return convert(fieldName, a0.get(fieldName), fieldClass);
+    };
   }
 
   /** Returns a function that projects fields.

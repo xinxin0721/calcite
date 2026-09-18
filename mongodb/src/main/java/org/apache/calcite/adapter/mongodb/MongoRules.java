@@ -290,6 +290,15 @@ public class MongoRules {
 
     @Override public RelNode convert(RelNode rel) {
       final LogicalFilter filter = (LogicalFilter) rel;
+      // If the condition cannot be pushed down to MongoDB (e.g. a LIKE with a
+      // non-literal pattern), leave the filter in Calcite rather than failing
+      // at query implementation time.
+      final List<String> fieldNames = mongoFieldNames(filter.getRowType());
+      if (MongoFilter.Translator.translateMatchOrNull(
+          rel.getCluster().getRexBuilder(), fieldNames,
+          filter.getCondition()) == null) {
+        return null;
+      }
       final RelTraitSet traitSet = filter.getTraitSet().replace(out);
       return new MongoFilter(
           rel.getCluster(),

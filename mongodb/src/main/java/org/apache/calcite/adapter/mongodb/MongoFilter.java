@@ -31,6 +31,8 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.fun.SqlLikeOperator;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.JsonBuilder;
 import org.apache.calcite.util.Pair;
@@ -82,6 +84,26 @@ public class MongoFilter extends Filter implements MongoRel {
 
   /** Translates {@link RexNode} expressions into MongoDB expression strings. */
   static class Translator {
+
+    /** Characters that have a special meaning in regular expressions and
+     * therefore must be escaped in a LIKE pattern. */
+    private static final String REGEX_META_CHARACTERS =
+        "\\.[]{}()*+-?^$|/";
+
+    /** Thrown when a condition cannot be expressed as a MongoDB query.
+     * The whole filter is then evaluated by Calcite instead. */
+    static final class CannotTranslate extends RuntimeException {
+      static final CannotTranslate INSTANCE = new CannotTranslate();
+
+      private CannotTranslate() {
+        super(null, null, false, false);
+      }
+
+      @Override public synchronized Throwable fillInStackTrace() {
+        return this;
+      }
+    }
+
     final JsonBuilder builder = new JsonBuilder();
     private final RexBuilder rexBuilder;
     private final List<String> fieldNames;
@@ -95,6 +117,17 @@ public class MongoFilter extends Filter implements MongoRel {
       Map<String, Object> map = builder.map();
       map.put("$match", translateOr(condition));
       return builder.toJsonString(map);
+    }
+
+    /** Returns the MongoDB query for a condition, or null if the condition
+     * cannot be pushed down to MongoDB. */
+    static @Nullable String translateMatchOrNull(RexBuilder rexBuilder,
+        List<String> fieldNames, RexNode condition) {
+      try {
+        return new Translator(rexBuilder, fieldNames).translateMatch(condition);
+      } catch (CannotTranslate e) {
+        return null;
+      }
     }
 
     private Map<String, Object> translateOr(RexNode condition) {
@@ -123,8 +156,9 @@ public class MongoFilter extends Filter implements MongoRel {
       final Map<String, RexLiteral> eqMap =
           new LinkedHashMap<>();
       final List<Map<String, Object>> orMapList = new ArrayList<>();
+      final List<Map<String, Object>> regexMapList = new ArrayList<>();
       for (RexNode node : RelOptUtil.conjunctions(node0)) {
-        translateMatch2(node, orMapList, multimap, eqMap);
+        translateMatch2(node, orMapList, regexMapList, multimap, eqMap);
       }
       Map<String, Object> map = builder.map();
       for (Map.Entry<String, RexLiteral> entry : eqMap.entrySet()) {
@@ -157,6 +191,15 @@ public class MongoFilter extends Filter implements MongoRel {
           }
         }
         map.put(entry.getKey(), map2);
+      }
+      if (map.isEmpty() && regexMapList.size() == 1) {
+        map = regexMapList.get(0);
+      } else if (!regexMapList.isEmpty()) {
+        if (!map.isEmpty()) {
+          regexMapList.add(map);
+        }
+        map = builder.map();
+        map.put("$and", regexMapList);
       }
       if (!orMapList.isEmpty()) {
         Map<String, Object> andMap = builder.map();
@@ -202,7 +245,9 @@ public class MongoFilter extends Filter implements MongoRel {
     }
 
     private Void translateMatch2(RexNode node, List<Map<String, Object>> orMapList,
-        Multimap<String, Pair<String, RexLiteral>> multimap, Map<String, RexLiteral> eqMap) {
+        List<Map<String, Object>> regexMapList,
+        Multimap<String, Pair<String, RexLiteral>> multimap,
+        Map<String, RexLiteral> eqMap) {
       switch (node.getKind()) {
       case EQUALS:
         return translateBinary(null, null, (RexCall) node, multimap, eqMap);
@@ -222,8 +267,12 @@ public class MongoFilter extends Filter implements MongoRel {
         return translateUnary("$ne", (RexCall) node, multimap, eqMap);
       case IS_NULL:
         return translateUnary("$eq", (RexCall) node, multimap, eqMap);
+      case LIKE:
+        return translateLike((RexCall) node, false, regexMapList);
+      case NOT:
+        return translateNot((RexCall) node, regexMapList);
       default:
-        throw new AssertionError("cannot translate " + node);
+        throw CannotTranslate.INSTANCE;
       }
     }
 
@@ -231,6 +280,145 @@ public class MongoFilter extends Filter implements MongoRel {
       Map<String, Object> or = translateOr(node);
       orMapList.add(or);
       return null;
+    }
+
+    /** Translates {@code NOT x}. Only {@code NOT (x LIKE ...)}, i.e. SQL
+    * {@code NOT LIKE}, can be pushed down. */
+    private Void translateNot(RexCall call, List<Map<String, Object>> regexMapList) {
+      final RexNode operand = call.getOperands().get(0);
+      if (operand.getKind() == SqlKind.LIKE) {
+        return translateLike((RexCall) operand, true, regexMapList);
+      }
+      throw CannotTranslate.INSTANCE;
+    }
+
+    /** Translates {@code x LIKE pattern [ESCAPE escape]} to
+    * {@code {x: {$regex: pattern}}} (wrapped in {@code $not} for
+    * {@code NOT LIKE}), which is later combined with {@code $and}. */
+    private Void translateLike(RexCall call, boolean negated,
+        List<Map<String, Object>> regexMapList) {
+      final SqlLikeOperator operator = (SqlLikeOperator) call.getOperator();
+      final List<RexNode> operands = call.getOperands();
+      final RexNode patternNode = operands.get(1);
+      if (!(patternNode instanceof RexLiteral)) {
+        throw CannotTranslate.INSTANCE;
+      }
+      final RexLiteral patternLiteral = (RexLiteral) patternNode;
+      final Object value = patternLiteral.getValue2();
+      if (!(value instanceof String)) {
+        throw CannotTranslate.INSTANCE;
+      }
+      final Character escape;
+      if (operands.size() > 2) {
+        final RexNode escapeNode = operands.get(2);
+        if (!(escapeNode instanceof RexLiteral)) {
+          throw CannotTranslate.INSTANCE;
+        }
+        final Object escapeValue = ((RexLiteral) escapeNode).getValue2();
+        if (escapeValue == null) {
+          escape = null;
+        } else if (escapeValue instanceof Character
+            || escapeValue instanceof String && ((String) escapeValue).length() == 1) {
+          escape = escapeValue.toString().charAt(0);
+        } else {
+          throw CannotTranslate.INSTANCE;
+        }
+      } else {
+        escape = null;
+      }
+      final String fieldName = fieldName(operands.get(0));
+      if (fieldName == null) {
+        throw CannotTranslate.INSTANCE;
+      }
+      final String regex;
+      try {
+        regex = likeToRegex((String) value, escape);
+      } catch (IllegalArgumentException e) {
+        throw CannotTranslate.INSTANCE;
+      }
+      final Map<String, Object> regexOp = builder.map();
+      regexOp.put("$regex", regex);
+      if (!operator.isCaseSensitive()) {
+        regexOp.put("$options", "i");
+      }
+      final Object predicate;
+      if (negated || operator.isNegated()) {
+        final Map<String, Object> notOp = builder.map();
+        notOp.put("$not", regexOp);
+        // SQL NOT LIKE yields UNKNOWN (and therefore filters the row out)
+        // when the value is NULL or the field is missing, whereas MongoDB's
+        // "$not: {$regex: ...}" matches such documents. Require the field to
+        // be non-null to preserve SQL NULL semantics.
+        notOp.put("$ne", null);
+        predicate = notOp;
+      } else {
+        predicate = regexOp;
+      }
+      final Map<String, Object> fieldMap = builder.map();
+      fieldMap.put(fieldName, predicate);
+      regexMapList.add(fieldMap);
+      return null;
+    }
+
+    /** Returns the MongoDB field name referenced by the left-hand side of a
+     * LIKE expression, unwrapping casts; returns null if it is not a simple
+     * field or map-item reference. */
+    private @Nullable String fieldName(RexNode node) {
+      switch (node.getKind()) {
+      case INPUT_REF:
+        final int index = ((RexInputRef) node).getIndex();
+        return index >= 0 && index < fieldNames.size()
+            ? fieldNames.get(index) : null;
+      case CAST:
+        return fieldName(((RexCall) node).operands.get(0));
+      case ITEM:
+        return MongoRules.isItem((RexCall) node);
+      default:
+        return null;
+      }
+    }
+
+    /** Converts a SQL LIKE pattern to an equivalent (anchored) MongoDB
+     * regular expression.
+     *
+     * <p>{@code %} becomes {@code [\s\S]*} so that it matches any number of
+     * characters including line separators, and {@code _} becomes
+     * {@code .}. All other regex meta-characters are escaped. The pattern is
+     * anchored with {@code ^} and {@code \z} because SQL LIKE matches the
+     * whole value, whereas MongoDB regular expressions match a substring. */
+    static String likeToRegex(String pattern, @Nullable Character escapeChar) {
+      final char escape = escapeChar == null ? 0 : escapeChar;
+      final StringBuilder regex = new StringBuilder("^");
+      final int length = pattern.length();
+      for (int i = 0; i < length; i++) {
+        final char c = pattern.charAt(i);
+        if (c == escape) {
+          if (i == length - 1) {
+            throw new IllegalArgumentException(
+                "LIKE pattern ends with the escape character: " + pattern);
+          }
+          final char next = pattern.charAt(++i);
+          if (next != '%' && next != '_' && next != escape) {
+            throw new IllegalArgumentException(
+                "Invalid LIKE escape sequence in pattern: " + pattern);
+          }
+          appendLiteral(regex, next);
+        } else if (c == '%') {
+          regex.append("[\\s\\S]*");
+        } else if (c == '_') {
+          regex.append('.');
+        } else {
+          appendLiteral(regex, c);
+        }
+      }
+      return regex.append("\\z").toString();
+    }
+
+    private static void appendLiteral(StringBuilder regex, char c) {
+      if (REGEX_META_CHARACTERS.indexOf(c) >= 0) {
+        regex.append('\\');
+      }
+      regex.append(c);
     }
 
     /** Translates a call to a binary operator, reversing arguments if
@@ -247,7 +435,7 @@ public class MongoFilter extends Filter implements MongoRel {
       if (b) {
         return null;
       }
-      throw new AssertionError("cannot translate op " + op + " call " + call);
+      throw CannotTranslate.INSTANCE;
     }
 
     /** Translates a call to a binary operator. Returns whether successful. */
@@ -299,7 +487,9 @@ public class MongoFilter extends Filter implements MongoRel {
       final RexNode left = call.operands.get(0);
       RelDataType nullType = rexBuilder.getTypeFactory().createSqlType(SqlTypeName.NULL);
       final RexNode right = rexBuilder.makeNullLiteral(nullType);
-      translateBinary2(op, left, right, multimap, eqMap);
+      if (!translateBinary2(op, left, right, multimap, eqMap)) {
+        throw CannotTranslate.INSTANCE;
+      }
       return null;
     }
   }

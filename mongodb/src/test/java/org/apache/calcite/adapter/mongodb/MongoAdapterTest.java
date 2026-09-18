@@ -119,7 +119,16 @@ public class MongoAdapterTest implements SchemaFactory {
     doc.put("ownerId", new BsonString("531e7789e4b0853ddb861313"));
     doc.put("arr", new BsonArray(Arrays.asList(new BsonString("a"), new BsonString("b"))));
     doc.put("binaryData", new BsonBinary("binaryData".getBytes(StandardCharsets.UTF_8)));
+    doc.put("label", new BsonString("a%b_c#d"));
     datatypes.insertOne(doc);
+    MongoCollection<BsonDocument> likeData = database.getCollection("like_data")
+        .withDocumentClass(BsonDocument.class);
+    if (likeData.countDocuments() > 0) {
+      likeData.deleteMany(new BsonDocument());
+    }
+    BsonDocument doc2 = new BsonDocument();
+    doc2.put("label", new BsonString("AB\nCD"));
+    likeData.insertOne(doc2);
 
     schema = new MongoSchema(database);
   }
@@ -661,6 +670,234 @@ public class MongoAdapterTest implements SchemaFactory {
             + "  MongoProject(STATE=[CAST(ITEM($0, 'state')):VARCHAR(2)], CITY=[CAST(ITEM($0, 'city')):VARCHAR(20)])\n"
             + "    MongoFilter(condition=[=(CAST(ITEM($0, 'state')):VARCHAR(2), 'CA')])\n"
             + "      MongoTableScan(table=[[mongo_raw, zips]])");
+  }
+
+  /** LIKE predicate is pushed down to a MongoDB {@code $regex} query. */
+  @Test void testFilterLikePrefix() {
+    assertModel(MODEL)
+        .query("select state, city from zips where city like 'LEWIS%'")
+        .returnsUnordered("STATE=ME; CITY=LEWISTON")
+        .explainContains(
+            "MongoFilter(condition=[LIKE(CAST(ITEM($0, 'city')):VARCHAR(20), 'LEWIS%')])")
+        .queryContains(
+            mongoChecker(
+                "{$match: {city: {$regex: \"^LEWIS[\\\\s\\\\S]*\\\\z\"}}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** Regular-expression meta-characters in the pattern are escaped. */
+  @Test void testFilterLikeRegexMetaChars() {
+    assertModel(MODEL)
+        .query("select \"store_id\", \"store_name\" from \"store\"\n"
+            + "where \"store_name\" like 'Store 1.'")
+        .returnsCount(0)
+        .queryContains(
+            mongoChecker(
+                "{$match: {store_name: {$regex: \"^Store 1\\\\.\\\\z\"}}}",
+                "{$project: {store_id: 1, store_name: 1}}"));
+  }
+
+  /** {@code _} matches exactly one character and is pushed down as
+   * {@code .}. */
+  @Test void testFilterLikeUnderscore() {
+    assertModel(MODEL)
+        .query("select state, city from zips where city like 'LAW_ON'")
+        .returnsUnordered("STATE=OK; CITY=LAWTON")
+        .queryContains(
+            mongoChecker(
+                "{$match: {city: {$regex: \"^LAW.ON\\\\z\"}}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** LIKE is case-sensitive; regular-expression meta-characters are escaped. */
+  @Test void testFilterLikeEscapedMetaChars() {
+    assertModel(MODEL)
+        .query("select \"store_id\", \"store_name\" from \"store\"\n"
+            + "where \"store_name\" like 'Store 1%' order by \"store_id\"")
+        .returnsOrdered("store_id=1.0; store_name=Store 1",
+            "store_id=10.0; store_name=Store 10",
+            "store_id=11.0; store_name=Store 11",
+            "store_id=12.0; store_name=Store 12",
+            "store_id=13.0; store_name=Store 13",
+            "store_id=14.0; store_name=Store 14",
+            "store_id=15.0; store_name=Store 15",
+            "store_id=16.0; store_name=Store 16",
+            "store_id=17.0; store_name=Store 17",
+            "store_id=18.0; store_name=Store 18",
+            "store_id=19.0; store_name=Store 19")
+        .queryContains(
+            mongoChecker(
+                "{$match: {store_name: {$regex: \"^Store 1[\\\\s\\\\S]*\\\\z\"}}}",
+                "{$project: {store_id: 1, store_name: 1}}",
+                "{$sort: {store_id: 1}}"));
+  }
+
+  /** LIKE matches the whole value, not a substring: the pattern is anchored. */
+  @Test void testFilterLikeAnchored() {
+    assertModel(MODEL)
+        .query("select state, city from zips where city like 'EWISTO'")
+        .returnsCount(0)
+        .queryContains(
+            mongoChecker(
+                "{$match: {city: {$regex: \"^EWISTO\\\\z\"}}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** Escaped wildcards are matched literally. */
+  @Test void testFilterLikeEscape() {
+    assertModel(MODEL)
+        .query("select \"store_id\", \"store_name\" from \"store\"\n"
+            + "where \"store_name\" like 'Store 1#%' escape '#'")
+        .explainContains("MongoFilter")
+        .returnsCount(0);
+
+    assertModel(MODEL)
+        .query("select \"store_id\", \"store_name\" from \"store\"\n"
+            + "where \"store_name\" like 'Store 1' escape '#'")
+        .returnsUnordered("store_id=1.0; store_name=Store 1")
+        .queryContains(
+            mongoChecker(
+                "{$match: {store_name: {$regex: \"^Store 1\\\\z\"}}}",
+                "{$project: {store_id: 1, store_name: 1}}"));
+
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"datatypes\"\n"
+            + "where cast(_MAP['label'] as varchar(20)) like 'a#%b_c%' escape '#'")
+        .returnsUnordered("LABEL=a%b_c#d")
+        .queryContains(
+            mongoChecker(
+                "{$match: {label: {$regex: \"^a%b.c[\\\\s\\\\S]*\\\\z\"}}}",
+                "{$project: {LABEL: '$label'}}"));
+
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"datatypes\"\n"
+            + "where cast(_MAP['label'] as varchar(20)) like 'a#%b#_c##%' escape '#'")
+        .returnsUnordered("LABEL=a%b_c#d")
+        .queryContains(
+            mongoChecker(
+                "{$match: {label: {$regex: \"^a%b_c#[\\\\s\\\\S]*\\\\z\"}}}",
+                "{$project: {LABEL: '$label'}}"));
+
+    // An invalid escape sequence makes the filter non-pushable; Calcite
+    // rejects it at validation time rather than crashing at runtime.
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"datatypes\"\n"
+            + "where cast(_MAP['label'] as varchar(20)) like 'a#b' escape '#'")
+        .throws_("Invalid escape sequence");
+  }
+
+  /** SQL {@code %} matches line separators, whereas {@code _} matches exactly
+   * one character that is not a line separator. */
+  @Test void testFilterLikeNewlines() {
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"like_data\"\n"
+            + "where cast(_MAP['label'] as varchar(20)) like 'AB%CD'")
+        .returnsValue("AB\nCD");
+
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"like_data\"\n"
+            + "where cast(_MAP['label'] as varchar(20)) like 'AB_CD'")
+        .returnsCount(0);
+  }
+
+
+  /** NOT LIKE is pushed down using {@code $not: {$regex: ...}}. */
+  @Test void testFilterNotLike() {
+    assertModel(MODEL)
+        .query("select state, city from zips where city not like 'LEWIS%'")
+        .returnsCount(ZIPS_SIZE - 1)
+        .queryContains(
+            mongoChecker(
+                "{$match: {city: {$not: {$regex: \"^LEWIS[\\\\s\\\\S]*\\\\z\"},"
+                    + " $ne: null}}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** NOT LIKE filters out rows where the column (or field) is NULL, matching
+   * SQL three-valued logic. */
+  @Test void testFilterNotLikeNull() {
+    // The "like_data" documents have no "city" field, so no row is returned.
+    assertModel(MODEL)
+        .query("select cast(_MAP['label'] as varchar(20)) as label\n"
+            + "from \"mongo_raw\".\"like_data\"\n"
+            + "where cast(_MAP['city'] as varchar(20)) not like 'X%'")
+        .returnsCount(0)
+        .queryContains(
+            mongoChecker(
+                "{$match: {city: {$not: {$regex: \"^X[\\\\s\\\\S]*\\\\z\"},"
+                    + " $ne: null}}}",
+                "{$project: {LABEL: '$label'}}"));
+  }
+
+  /** NOT LIKE inside OR and AND is pushed down. */
+  @Test void testFilterNotLikeCombined() {
+    assertModel(MODEL)
+        .query("select state, city from zips\n"
+            + "where city not like 'LEWIS%' and state = 'ME'")
+        .returnsUnordered("STATE=ME; CITY=BANGOR")
+        .queryContains(
+            mongoChecker(
+                "{$match: {$and: ["
+                    + "{city: {$not: {$regex: \"^LEWIS[\\\\s\\\\S]*\\\\z\"}, "
+                    + "$ne: null}}, "
+                    + "{state: \"ME\"}]}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** A LIKE predicate combined with an equality on another field is pushed
+   * down as a single {@code $and} query. */
+  @Test void testFilterLikeAndEquals() {
+    assertModel(MODEL)
+        .query("select state, city from zips\n"
+            + "where state = 'ME' and city like 'LEWIS%'")
+        .returnsUnordered("STATE=ME; CITY=LEWISTON")
+        .queryContains(
+            mongoChecker(
+                "{$match: {$and: ["
+                    + "{city: {$regex: \"^LEWIS[\\\\s\\\\S]*\\\\z\"}}, "
+                    + "{state: \"ME\"}]}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** LIKE predicates combined with OR are pushed down too. */
+  @Test void testFilterLikeOr() {
+    assertModel(MODEL)
+        .query("select state, city from zips\n"
+            + "where city like 'LEWIS%' or city like 'HAT%'")
+        .returnsUnordered("STATE=ME; CITY=LEWISTON",
+            "STATE=KY; CITY=HATTON",
+            "STATE=MS; CITY=HATTIESBURG")
+        .queryContains(
+            mongoChecker(
+                "{$match: {$or: ["
+                    + "{city: {$regex: \"^LEWIS[\\\\s\\\\S]*\\\\z\"}}, "
+                    + "{city: {$regex: \"^HAT[\\\\s\\\\S]*\\\\z\"}}]}}",
+                "{$project: {STATE: '$state', CITY: '$city'}}"));
+  }
+
+  /** LIKE with a non-literal pattern cannot be pushed down, so the whole
+   * filter remains in Calcite and the query still returns correct results. */
+  @Test void testFilterLikeNonLiteralFallback() {
+    assertModel(MODEL)
+        .query("select a.state, a.city from zips a, zips b\n"
+            + "where a.city like b.city and a.id = b.id")
+        .explainContains("EnumerableCalc")
+        .returnsCount(ZIPS_SIZE);
+  }
+
+  /** A conjunct that cannot be pushed down makes the whole filter stay in
+   * Calcite; the query must not fail and must remain correct. */
+  @Test void testFilterLikeMixedUnsupportedFallback() {
+    assertModel(MODEL)
+        .query("select state, city from zips\n"
+            + "where city like 'LEWIS%' and char_length(city) > 5")
+        .explainContains("EnumerableCalc")
+        .returnsUnordered("STATE=ME; CITY=LEWISTON");
   }
 
   /** MongoDB's predicates are handed (they can only accept literals on the
