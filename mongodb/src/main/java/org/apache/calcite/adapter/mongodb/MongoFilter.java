@@ -31,6 +31,8 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
+import org.apache.calcite.runtime.Like;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.JsonBuilder;
 import org.apache.calcite.util.Pair;
@@ -78,6 +80,31 @@ public class MongoFilter extends Filter implements MongoRel {
             MongoRules.mongoFieldNames(getRowType()));
     String match = translator.translateMatch(condition);
     implementor.add(null, match);
+  }
+
+  /** Returns whether every LIKE (or NOT LIKE) expression in {@code condition}
+   * can be pushed down to MongoDB. LIKE expressions that cannot be translated
+   * (for example, those with a non-literal pattern) are left for Calcite to
+   * evaluate, rather than causing the query to fail. */
+  static boolean canPushDown(RexNode condition) {
+    if (!(condition instanceof RexCall)) {
+      return true;
+    }
+    final RexCall call = (RexCall) condition;
+    switch (call.getKind()) {
+    case LIKE:
+      return Translator.isTranslatableLike(call);
+    case NOT:
+      return call.operands.get(0).getKind() == SqlKind.LIKE
+          && Translator.isTranslatableLike((RexCall) call.operands.get(0));
+    default:
+      for (RexNode operand : call.operands) {
+        if (!canPushDown(operand)) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
 
   /** Translates {@link RexNode} expressions into MongoDB expression strings. */
@@ -222,6 +249,10 @@ public class MongoFilter extends Filter implements MongoRel {
         return translateUnary("$ne", (RexCall) node, multimap, eqMap);
       case IS_NULL:
         return translateUnary("$eq", (RexCall) node, multimap, eqMap);
+      case LIKE:
+        return translateLike((RexCall) node, multimap);
+      case NOT:
+        return translateNot((RexCall) node, orMapList);
       default:
         throw new AssertionError("cannot translate " + node);
       }
@@ -301,6 +332,162 @@ public class MongoFilter extends Filter implements MongoRel {
       final RexNode right = rexBuilder.makeNullLiteral(nullType);
       translateBinary2(op, left, right, multimap, eqMap);
       return null;
+    }
+
+    /** Translates LIKE to {$regex: ...}. */
+    private Void translateLike(RexCall call,
+        Multimap<String, Pair<String, RexLiteral>> multimap) {
+      final RexNode left = stripCast(call.operands.get(0));
+      final RexNode right = call.operands.get(1);
+
+      // LIKE must have a literal on the right side
+      if (right.getKind() != SqlKind.LITERAL) {
+        throw new AssertionError("cannot translate LIKE with non-literal pattern: " + call);
+      }
+      final RexLiteral patternLiteral = (RexLiteral) right;
+      final String sqlPattern = patternLiteral.getValue2().toString();
+
+      final @Nullable String escapeStr = escapeStr(call);
+      final String finalRegex = Like.sqlToRegexAnchored(sqlPattern, escapeStr);
+
+      switch (left.getKind()) {
+      case INPUT_REF:
+        final RexInputRef left1 = (RexInputRef) left;
+        String name = fieldNames.get(left1.getIndex());
+        multimap.put(name, Pair.of("$regex", rexBuilder.makeLiteral(finalRegex)));
+        return null;
+      case ITEM:
+        String itemName = MongoRules.isItem((RexCall) left);
+        if (itemName != null) {
+          multimap.put(itemName, Pair.of("$regex", rexBuilder.makeLiteral(finalRegex)));
+          return null;
+        }
+        // fall through
+      default:
+        throw new AssertionError("cannot translate LIKE " + call);
+      }
+    }
+
+    /** Translates NOT to a MongoDB $nor expression. */
+    private Void translateNot(RexCall call, List<Map<String, Object>> orMapList) {
+      final RexNode operand = call.operands.get(0);
+      switch (operand.getKind()) {
+      case LIKE:
+        return translateNotLike((RexCall) operand, orMapList);
+      default:
+        throw new AssertionError("cannot translate NOT " + call);
+      }
+    }
+
+    /** Translates NOT LIKE to {$nor: [{field: {$regex: ...}}]}. */
+    private Void translateNotLike(RexCall call, List<Map<String, Object>> orMapList) {
+      final RexNode left = stripCast(call.operands.get(0));
+      final RexNode right = call.operands.get(1);
+
+      if (right.getKind() != SqlKind.LITERAL) {
+        throw new AssertionError("cannot translate NOT LIKE with non-literal pattern: " + call);
+      }
+      final RexLiteral patternLiteral = (RexLiteral) right;
+      final String sqlPattern = patternLiteral.getValue2().toString();
+
+      final @Nullable String escapeStr = escapeStr(call);
+      final String finalRegex = Like.sqlToRegexAnchored(sqlPattern, escapeStr);
+
+      final String name;
+      switch (left.getKind()) {
+      case INPUT_REF:
+        final RexInputRef left1 = (RexInputRef) left;
+        name = fieldNames.get(left1.getIndex());
+        break;
+      case ITEM:
+        String itemName = MongoRules.isItem((RexCall) left);
+        if (itemName != null) {
+          name = itemName;
+          break;
+        }
+        // fall through
+      default:
+        throw new AssertionError("cannot translate NOT LIKE " + call);
+      }
+
+      Map<String, Object> regexMap = builder.map();
+      Map<String, Object> regexOp = builder.map();
+      regexOp.put("$regex", finalRegex);
+      regexMap.put(name, regexOp);
+      List<Object> norList = builder.list();
+      norList.add(regexMap);
+      Map<String, Object> norMap = builder.map();
+      norMap.put("$nor", norList);
+      orMapList.add(norMap);
+      return null;
+    }
+
+    /** Strips a leading CAST, if any. MongoDB is implicitly typed. */
+    private static RexNode stripCast(RexNode node) {
+      if (node.getKind() == SqlKind.CAST) {
+        return ((RexCall) node).operands.get(0);
+      }
+      return node;
+    }
+
+    /** Returns the escape string declared in a LIKE expression, or null. */
+    private static @Nullable String escapeStr(RexCall call) {
+      if (call.operands.size() != 3) {
+        return null;
+      }
+      final RexNode escapeNode = call.operands.get(2);
+      if (escapeNode.getKind() != SqlKind.LITERAL) {
+        throw new AssertionError("cannot translate LIKE with non-literal escape: " + call);
+      }
+      final String escape = ((RexLiteral) escapeNode).getValue2().toString();
+      if (escape.length() != 1) {
+        throw new AssertionError("cannot translate LIKE with multi-character escape: " + call);
+      }
+      return escape;
+    }
+
+    /** Returns whether a LIKE call can be translated to a MongoDB $regex
+     * expression. Calls that cannot be translated (for example, those with a
+     * non-literal pattern or an invalid escape sequence) are evaluated by
+     * Calcite instead. */
+    private static boolean isTranslatableLike(RexCall call) {
+      final RexNode left = stripCast(call.operands.get(0));
+      switch (left.getKind()) {
+      case INPUT_REF:
+        break;
+      case ITEM:
+        if (MongoRules.isItem((RexCall) left) == null) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+      }
+      final RexNode pattern = call.operands.get(1);
+      if (pattern.getKind() != SqlKind.LITERAL
+          || !(((RexLiteral) pattern).getValue2() instanceof String)) {
+        return false;
+      }
+      final @Nullable String escape;
+      if (call.operands.size() == 3) {
+        final RexNode escapeNode = call.operands.get(2);
+        if (escapeNode.getKind() != SqlKind.LITERAL
+            || !(((RexLiteral) escapeNode).getValue2() instanceof String)
+            || ((String) ((RexLiteral) escapeNode).getValue2()).length() != 1) {
+          return false;
+        }
+        escape = (String) ((RexLiteral) escapeNode).getValue2();
+      } else {
+        escape = null;
+      }
+      try {
+        Like.sqlToRegexAnchored((String) ((RexLiteral) pattern).getValue2(), escape);
+        return true;
+      } catch (RuntimeException e) {
+        // Invalid escape sequence; let Calcite evaluate the LIKE so that
+        // the error is raised at runtime, as it would be without push-down.
+        return false;
+      }
     }
   }
 }

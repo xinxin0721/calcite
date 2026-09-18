@@ -288,6 +288,14 @@ public class MongoRules {
       super(config);
     }
 
+    @Override public boolean matches(RelOptRuleCall call) {
+      // LIKE (and NOT LIKE) expressions that cannot be translated to a
+      // MongoDB $regex are not pushed down; they are evaluated by Calcite
+      // instead of causing the query to fail.
+      final LogicalFilter filter = call.rel(0);
+      return MongoFilter.canPushDown(filter.getCondition());
+    }
+
     @Override public RelNode convert(RelNode rel) {
       final LogicalFilter filter = (LogicalFilter) rel;
       final RelTraitSet traitSet = filter.getTraitSet().replace(out);
