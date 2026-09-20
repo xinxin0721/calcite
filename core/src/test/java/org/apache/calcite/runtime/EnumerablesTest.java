@@ -342,6 +342,245 @@ class EnumerablesTest {
         JoinType.LEFT);
   }
 
+  @Test void testMergeJoinRight() {
+    // RIGHT join tests:
+    // Matching keys at start
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(1, 4),
+        equalTo("[1-1, 4-4]"),
+        equalTo("[1-1, 4-4]"),
+        equalTo("[1-1, 4-4, null-null]"),
+        equalTo("[1-1, 4-4, null-null]"),
+        JoinType.RIGHT);
+    // Matching key at start and end of right, not of left
+    testIntersect(
+        newArrayList(0, 1, 3, 4, 5),
+        newArrayList(1, 4),
+        equalTo("[1-1, 4-4]"),
+        equalTo("[1-1, 4-4]"),
+        equalTo("[1-1, 4-4, null-null]"),
+        equalTo("[1-1, 4-4, null-null]"),
+        JoinType.RIGHT);
+    // Matching key at start and end of left, not right
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(0, 1, 4, 5),
+        equalTo("[null-0, 1-1, 4-4, null-5]"),
+        equalTo("[null-0, 1-1, 4-4, null-5]"),
+        equalTo("[null-0, 1-1, 4-4, null-5, null-null]"),
+        equalTo("[null-0, 1-1, 4-4, null-5, null-null]"),
+        JoinType.RIGHT);
+    // Matching key not at start or end of left or right
+    testIntersect(
+        newArrayList(0, 2, 3, 4, 5),
+        newArrayList(1, 3, 4, 6),
+        equalTo("[null-1, 3-3, 4-4, null-6]"),
+        equalTo("[null-1, 3-3, 4-4, null-6]"),
+        equalTo("[null-1, 3-3, 4-4, null-6, null-null]"),
+        equalTo("[null-1, 3-3, 4-4, null-6, null-null]"),
+        JoinType.RIGHT);
+    // Matching duplicated keys
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(1, 1, 4, 4),
+        equalTo("[1-1, 1-1, 4-4, 4-4]"),
+        equalTo("[1-1, 1-1, 4-4, 4-4]"),
+        equalTo("[1-1, 1-1, 4-4, 4-4, null-null]"),
+        equalTo("[1-1, 1-1, 4-4, 4-4, null-null]"),
+        JoinType.RIGHT);
+    // No overlap
+    testIntersect(
+        newArrayList(0, 2, 4),
+        newArrayList(1, 3, 5),
+        equalTo("[null-1, null-3, null-5]"),
+        equalTo("[null-1, null-3, null-5]"),
+        equalTo("[null-1, null-3, null-5, null-null]"),
+        equalTo("[null-1, null-3, null-5, null-null]"),
+        JoinType.RIGHT);
+    // Left empty
+    testIntersect(
+        new ArrayList<Integer>(),
+        newArrayList(1, 3, 4, 6),
+        equalTo("[null-1, null-3, null-4, null-6]"),
+        equalTo("[null-1, null-3, null-4, null-6]"),
+        equalTo("[null-1, null-3, null-4, null-6, null-null]"),
+        equalTo("[null-1, null-3, null-4, null-6, null-null]"),
+        JoinType.RIGHT);
+    // Right empty
+    testIntersect(
+        newArrayList(3, 7),
+        new ArrayList<Integer>(),
+        equalTo("[]"),
+        equalTo("[]"),
+        equalTo("[null-null]"),
+        equalTo("[null-null]"),
+        JoinType.RIGHT);
+    // Both empty
+    testIntersect(
+        new ArrayList<Integer>(),
+        new ArrayList<Integer>(),
+        equalTo("[]"),
+        equalTo("[]"),
+        equalTo("[null-null]"),
+        equalTo("[null-null]"),
+        JoinType.RIGHT);
+  }
+
+  @Test void testMergeJoinFull() {
+    // FULL join tests:
+    // Matching keys at start
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(1, 4),
+        equalTo("[1-1, 3-null, 4-4]"),
+        equalTo("[1-1, 3-null, 4-4, null-null]"),
+        equalTo("[1-1, 3-null, 4-4, null-null]"),
+        equalTo("[1-1, 3-null, 4-4, null-null, null-null]"),
+        JoinType.FULL);
+    // Matching key at start and end of right, not of left
+    testIntersect(
+        newArrayList(0, 1, 3, 4, 5),
+        newArrayList(1, 4),
+        equalTo("[0-null, 1-1, 3-null, 4-4, 5-null]"),
+        equalTo("[0-null, 1-1, 3-null, 4-4, 5-null, null-null]"),
+        equalTo("[0-null, 1-1, 3-null, 4-4, 5-null, null-null]"),
+        equalTo("[0-null, 1-1, 3-null, 4-4, 5-null, null-null, null-null]"),
+        JoinType.FULL);
+    // Matching key at start and end of left, not right
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(0, 1, 4, 5),
+        equalTo("[null-0, 1-1, 3-null, 4-4, null-5]"),
+        equalTo("[null-0, 1-1, 3-null, 4-4, null-null, null-5]"),
+        equalTo("[null-0, 1-1, 3-null, 4-4, null-5, null-null]"),
+        equalTo("[null-0, 1-1, 3-null, 4-4, null-null, null-5, null-null]"),
+        JoinType.FULL);
+    // Matching key not at start or end of left or right
+    testIntersect(
+        newArrayList(0, 2, 3, 4, 5),
+        newArrayList(1, 3, 4, 6),
+        equalTo("[0-null, null-1, 2-null, 3-3, 4-4, 5-null, null-6]"),
+        equalTo("[0-null, null-1, 2-null, 3-3, 4-4, 5-null, null-null, null-6]"),
+        equalTo("[0-null, null-1, 2-null, 3-3, 4-4, 5-null, null-6, null-null]"),
+        equalTo("[0-null, null-1, 2-null, 3-3, 4-4, 5-null, null-null, null-6, null-null]"),
+        JoinType.FULL);
+    // Matching duplicated keys
+    testIntersect(
+        newArrayList(1, 3, 4),
+        newArrayList(1, 1, 4, 4),
+        equalTo("[1-1, 1-1, 3-null, 4-4, 4-4]"),
+        equalTo("[1-1, 1-1, 3-null, 4-4, 4-4, null-null]"),
+        equalTo("[1-1, 1-1, 3-null, 4-4, 4-4, null-null]"),
+        equalTo("[1-1, 1-1, 3-null, 4-4, 4-4, null-null, null-null]"),
+        JoinType.FULL);
+    // No overlap
+    testIntersect(
+        newArrayList(0, 2, 4),
+        newArrayList(1, 3, 5),
+        equalTo("[0-null, null-1, 2-null, null-3, 4-null, null-5]"),
+        equalTo("[0-null, null-1, 2-null, null-3, 4-null, null-null, null-5]"),
+        equalTo("[0-null, null-1, 2-null, null-3, 4-null, null-5, null-null]"),
+        equalTo("[0-null, null-1, 2-null, null-3, 4-null, null-null, null-5, null-null]"),
+        JoinType.FULL);
+    // Left empty
+    testIntersect(
+        new ArrayList<Integer>(),
+        newArrayList(1, 3, 4, 6),
+        equalTo("[null-1, null-3, null-4, null-6]"),
+        equalTo("[null-null, null-1, null-3, null-4, null-6]"),
+        equalTo("[null-1, null-3, null-4, null-6, null-null]"),
+        equalTo("[null-null, null-1, null-3, null-4, null-6, null-null]"),
+        JoinType.FULL);
+    // Right empty
+    testIntersect(
+        newArrayList(3, 7),
+        new ArrayList<Integer>(),
+        equalTo("[3-null, 7-null]"),
+        equalTo("[3-null, 7-null, null-null]"),
+        equalTo("[3-null, 7-null, null-null]"),
+        equalTo("[3-null, 7-null, null-null, null-null]"),
+        JoinType.FULL);
+    // Both empty
+    testIntersect(
+        new ArrayList<Integer>(),
+        new ArrayList<Integer>(),
+        equalTo("[]"),
+        equalTo("[null-null]"),
+        equalTo("[null-null]"),
+        equalTo("[null-null, null-null]"),
+        JoinType.FULL);
+  }
+
+  /** Tests that the results of merge join for RIGHT and FULL join types
+   * match (as multisets) the results of the nested loop join implementation
+   * on the same inputs, including inputs with duplicate keys, unmatched rows
+   * on both sides, empty inputs and null keys (nulls are at the end of the
+   * inputs, as required by merge join). */
+  @Test void testMergeRightFullJoinMatchesNestedLoopJoin() {
+    final List<List<Integer>> inputs = new ArrayList<>();
+    inputs.add(newArrayList(1, 3, 4));
+    inputs.add(newArrayList(1, 1, 4, 4));
+    inputs.add(newArrayList(0, 2, 4));
+    inputs.add(newArrayList(1, 3, 5));
+    inputs.add(newArrayList(3, 7));
+    inputs.add(newArrayList(1, 2, 3, 4, 5));
+    inputs.add(new ArrayList<>());
+    final Predicate2<String, String> equi =
+        (v0, v1) -> v0 != null && v0.equals(v1);
+    final Function2<String, String, String> resultSelector =
+        (v0, v1) -> String.valueOf(v0) + "-" + String.valueOf(v1);
+    for (JoinType joinType : new JoinType[] {JoinType.RIGHT, JoinType.FULL}) {
+      for (List<Integer> left : inputs) {
+        for (List<Integer> right : inputs) {
+          for (int nullMask = 0; nullMask < 4; nullMask++) {
+            // Use distinct String instances, so that rows with equal keys
+            // are still distinct objects (as they are in real queries)
+            final List<String> leftInput = new ArrayList<>();
+            for (Integer key : left) {
+              leftInput.add(Integer.toString(key));
+            }
+            final List<String> rightInput = new ArrayList<>();
+            for (Integer key : right) {
+              rightInput.add(Integer.toString(key));
+            }
+            if ((nullMask & 1) != 0) {
+              leftInput.add(null);
+            }
+            if ((nullMask & 2) != 0) {
+              rightInput.add(null);
+            }
+            final List<String> mergeJoinResult =
+                EnumerableDefaults.mergeJoin(
+                    Linq4j.asEnumerable(leftInput),
+                    Linq4j.asEnumerable(rightInput),
+                    Functions.identitySelector(),
+                    Functions.identitySelector(),
+                    equi,
+                    resultSelector,
+                    joinType,
+                    null,
+                    null)
+                .orderBy(Functions.identitySelector())
+                .toList();
+            final List<String> nestedLoopJoinResult =
+                EnumerableDefaults.nestedLoopJoin(
+                    Linq4j.asEnumerable(leftInput),
+                    Linq4j.asEnumerable(rightInput),
+                    equi,
+                    resultSelector,
+                    joinType)
+                .orderBy(Functions.identitySelector())
+                .toList();
+            assertThat("joinType=" + joinType + ", left=" + leftInput
+                + ", right=" + rightInput,
+                mergeJoinResult, equalTo(nestedLoopJoinResult));
+          }
+        }
+      }
+    }
+  }
+
   private static <T extends Comparable<T>> void testIntersect(
       List<T> list0, List<T> list1, org.hamcrest.Matcher<String> matcher, JoinType joinType) {
     testIntersect(list0, list1, matcher, matcher, joinType);
@@ -350,6 +589,15 @@ class EnumerablesTest {
   private static <T extends Comparable<T>> void testIntersect(
       List<T> list0, List<T> list1, org.hamcrest.Matcher<String> matcher,
       org.hamcrest.Matcher<String> matcherNullLeft, JoinType joinType) {
+    testIntersect(list0, list1, matcher, matcherNullLeft, matcher, matcherNullLeft,
+        joinType);
+  }
+
+  private static <T extends Comparable<T>> void testIntersect(
+      List<T> list0, List<T> list1, org.hamcrest.Matcher<String> matcher,
+      org.hamcrest.Matcher<String> matcherNullLeft,
+      org.hamcrest.Matcher<String> matcherNullRight,
+      org.hamcrest.Matcher<String> matcherNullBoth, JoinType joinType) {
     assertThat(intersect(list0, list1, joinType).toList(),
         hasToString(matcher));
 
@@ -364,34 +612,38 @@ class EnumerablesTest {
     list0.remove(list0.size() - 1);
     list1.add(null);
     assertThat(intersect(list0, list1, joinType).toList(),
-        hasToString(matcher));
+        hasToString(matcherNullRight));
 
     // Null at the end of left and right
     list0.add(null);
     assertThat(intersect(list0, list1, joinType).toList(),
-        hasToString(matcherNullLeft));
+        hasToString(matcherNullBoth));
   }
 
   private static <T extends Comparable<T>> Enumerable<String> intersect(
       List<T> list0, List<T> list1, JoinType joinType) {
-    if (joinType == JoinType.LEFT) {
+    switch (joinType) {
+    case LEFT:
+    case RIGHT:
+    case FULL:
       return EnumerableDefaults.mergeJoin(
           Linq4j.asEnumerable(list0),
           Linq4j.asEnumerable(list1),
           Functions.identitySelector(),
           Functions.identitySelector(),
           (v0, v1) -> String.valueOf(v0) + "-" + String.valueOf(v1),
-          JoinType.LEFT,
+          joinType,
+          null);
+    default:
+      return EnumerableDefaults.mergeJoin(
+          Linq4j.asEnumerable(list0),
+          Linq4j.asEnumerable(list1),
+          Functions.identitySelector(),
+          Functions.identitySelector(),
+          (v0, v1) -> String.valueOf(v0),
+          joinType,
           null);
     }
-    return EnumerableDefaults.mergeJoin(
-        Linq4j.asEnumerable(list0),
-        Linq4j.asEnumerable(list1),
-        Functions.identitySelector(),
-        Functions.identitySelector(),
-        (v0, v1) -> String.valueOf(v0),
-        joinType,
-        null);
   }
 
   @Test void testMergeJoinWithPredicate() {
@@ -742,6 +994,215 @@ class EnumerablesTest {
         EnumerableDefaults.nestedLoopJoin(EMPS, DEPTS, EMP_DEPT_EQUAL_DEPTNO,
             EMP_DEPT_TO_STRING, JoinType.INNER).toList(),
         hasToString("[{Theodore, 20, 20, Sales}, {Sebastian, 20, 20, Sales}]"));
+  }
+
+  @Test void testMergeRightJoin() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(10, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(25, "HR"),
+                    new Dept(30, "Research"),
+                    new Dept(40, "Development"))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(10, "Fred"),
+                    new Emp(20, "Theodore"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Joe"),
+                    new Emp(30, "Greg"),
+                    new Emp(50, "Mary"))),
+            d -> d.deptno,
+            e -> e.deptno,
+            null,
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.RIGHT,
+            null, null).toList(),
+        hasToString("[Dept(10, Marketing)-Emp(10, Fred),"
+            + " Dept(20, Sales)-Emp(20, Theodore),"
+            + " Dept(20, Sales)-Emp(20, Sebastian),"
+            + " Dept(30, Research)-Emp(30, Joe),"
+            + " Dept(30, Research)-Emp(30, Greg),"
+            + " null-Emp(50, Mary)]"));
+  }
+
+  @Test void testMergeFullJoin() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(10, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(25, "HR"),
+                    new Dept(30, "Research"),
+                    new Dept(40, "Development"))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(10, "Fred"),
+                    new Emp(20, "Theodore"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Joe"),
+                    new Emp(30, "Greg"),
+                    new Emp(50, "Mary"))),
+            d -> d.deptno,
+            e -> e.deptno,
+            null,
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.FULL,
+            null, null).toList(),
+        hasToString("[Dept(10, Marketing)-Emp(10, Fred),"
+            + " Dept(20, Sales)-Emp(20, Theodore),"
+            + " Dept(20, Sales)-Emp(20, Sebastian),"
+            + " Dept(25, HR)-null,"
+            + " Dept(30, Research)-Emp(30, Joe),"
+            + " Dept(30, Research)-Emp(30, Greg),"
+            + " Dept(40, Development)-null,"
+            + " null-Emp(50, Mary)]"));
+  }
+
+  @Test void testMergeRightJoinWithPredicate() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(10, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(25, "HR"),
+                    new Dept(30, "Research"),
+                    new Dept(40, "Development"))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(10, "Fred"),
+                    new Emp(20, "Theodore"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Joe"),
+                    new Emp(30, "Greg"),
+                    new Emp(50, "Mary"))),
+            d -> d.deptno,
+            e -> e.deptno,
+            (d, e) -> e.name.contains("a"),
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.RIGHT,
+            null, null)
+        // the order of unmatched rows within a key group is not deterministic
+        .orderBy(Functions.identitySelector()).toList(),
+        hasToString("[Dept(20, Sales)-Emp(20, Sebastian),"
+            + " null-Emp(10, Fred),"
+            + " null-Emp(20, Theodore),"
+            + " null-Emp(30, Greg),"
+            + " null-Emp(30, Joe),"
+            + " null-Emp(50, Mary)]"));
+  }
+
+  @Test void testMergeFullJoinWithPredicate() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(10, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(25, "HR"),
+                    new Dept(30, "Research"),
+                    new Dept(40, "Development"))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(10, "Fred"),
+                    new Emp(20, "Theodore"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Joe"),
+                    new Emp(30, "Greg"),
+                    new Emp(50, "Mary"))),
+            d -> d.deptno,
+            e -> e.deptno,
+            (d, e) -> e.name.contains("a"),
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.FULL,
+            null, null)
+        // the order of unmatched rows within a key group is not deterministic
+        .orderBy(Functions.identitySelector()).toList(),
+        hasToString("[Dept(10, Marketing)-null,"
+            + " Dept(20, Sales)-Emp(20, Sebastian),"
+            + " Dept(25, HR)-null,"
+            + " Dept(30, Research)-null,"
+            + " Dept(40, Development)-null,"
+            + " null-Emp(10, Fred),"
+            + " null-Emp(20, Theodore),"
+            + " null-Emp(30, Greg),"
+            + " null-Emp(30, Joe),"
+            + " null-Emp(50, Mary)]"));
+  }
+
+  @Test void testMergeRightJoinWithNullKeys() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(30, "Fred"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Theodore"),
+                    new Emp(20, "Zoey"),
+                    new Emp(40, null),
+                    new Emp(30, null))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(15, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(30, "Theodore"),
+                    new Dept(25, "Theodore"),
+                    new Dept(33, "Zoey"),
+                    new Dept(40, null))),
+            e -> e.name,
+            d -> d.name,
+            (e, d) -> e.name.startsWith("T"),
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.RIGHT,
+            null, null).toList(),
+        hasToString("[null-Dept(15, Marketing),"
+            + " null-Dept(20, Sales),"
+            + " Emp(30, Theodore)-Dept(30, Theodore),"
+            + " Emp(30, Theodore)-Dept(25, Theodore),"
+            + " null-Dept(33, Zoey),"
+            + " null-Dept(40, null)]"));
+  }
+
+  @Test void testMergeFullJoinWithNullKeys() {
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Emp(30, "Fred"),
+                    new Emp(20, "Sebastian"),
+                    new Emp(30, "Theodore"),
+                    new Emp(20, "Zoey"),
+                    new Emp(40, null),
+                    new Emp(30, null))),
+            Linq4j.asEnumerable(
+                Arrays.asList(
+                    new Dept(15, "Marketing"),
+                    new Dept(20, "Sales"),
+                    new Dept(30, "Theodore"),
+                    new Dept(25, "Theodore"),
+                    new Dept(33, "Zoey"),
+                    new Dept(40, null))),
+            e -> e.name,
+            d -> d.name,
+            (e, d) -> e.name.startsWith("T"),
+            (v0, v1) -> v0 + "-" + v1,
+            JoinType.FULL,
+            null, null).toList(),
+        hasToString("[Emp(30, Fred)-null,"
+            + " null-Dept(15, Marketing),"
+            + " null-Dept(20, Sales),"
+            + " Emp(20, Sebastian)-null,"
+            + " Emp(30, Theodore)-Dept(30, Theodore),"
+            + " Emp(30, Theodore)-Dept(25, Theodore),"
+            + " Emp(20, Zoey)-null,"
+            + " null-Dept(33, Zoey),"
+            + " Emp(40, null)-null,"
+            + " Emp(30, null)-null,"
+            + " null-Dept(40, null)]"));
   }
 
   @Test void testNestedLoopLeftJoin() {

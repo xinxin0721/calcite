@@ -107,7 +107,23 @@ class EnumerableMergeJoinRule extends ConverterRule {
     RelTraitSet traitSet = join.getTraitSet()
         .replace(EnumerableConvention.INSTANCE);
     if (!collations.isEmpty()) {
-      traitSet = traitSet.replace(collations);
+      switch (join.getJoinType()) {
+      case RIGHT:
+        // A right join is only sorted on the right join keys: unmatched
+        // right rows (with nulls in the left columns) are interleaved in
+        // the output, so the left collation is not preserved.
+        traitSet = traitSet.replace(collations.get(1));
+        break;
+      case FULL:
+        // A full join is sorted on neither the left nor the right join
+        // keys: unmatched rows from both sides are interleaved in the
+        // output, so no collation can be claimed.
+        traitSet = traitSet.replace(RelCollations.EMPTY);
+        break;
+      default:
+        traitSet = traitSet.replace(collations);
+        break;
+      }
     }
     // Re-arrange condition: first the equi-join elements, then the non-equi-join ones (if any);
     // this is not strictly necessary but it will be useful to avoid spurious errors in the

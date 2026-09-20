@@ -82,8 +82,9 @@ EnumerableCombine
       EnumerableTableScan(table=[[scott, DEPT]])
       EnumerableTableScan(table=[[scott, EMP]])
   EnumerableProject(EMPNO=[$0], DNAME=[$9])
-    EnumerableHashJoin(condition=[=($7, $8)], joinType=[full])
-      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableMergeJoin(condition=[=($7, $8)], joinType=[full])
+      EnumerableSort(sort0=[$7], dir0=[ASC])
+        EnumerableTableScan(table=[[scott, EMP]])
       EnumerableTableScan(table=[[scott, DEPT]])
 ]]>
     </Resource>

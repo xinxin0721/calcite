@@ -494,15 +494,36 @@ public class RelMdCollation
     assert EnumerableMergeJoin.isMergeJoinSupported(joinType)
         : "EnumerableMergeJoin unsupported for join type " + joinType;
 
+    final int leftFieldCount = left.getRowType().getFieldCount();
     final ImmutableList<RelCollation> leftCollations = mq.collations(left);
     if (!joinType.projectsRight()) {
       return leftCollations;
     }
-    if (leftCollations == null) {
-      return null;
+    if (joinType == JoinRelType.FULL) {
+      // A full outer join interleaves unmatched rows from both inputs
+      // (with nulls in the other input's columns), so it does not preserve
+      // the collations of either input.
+      return ImmutableList.of(RelCollations.EMPTY);
     }
 
     final ImmutableList<RelCollation> rightCollations = mq.collations(right);
+    if (joinType == JoinRelType.RIGHT) {
+      // A right outer join is sorted on the right input's join keys; the
+      // left input's collations are not preserved, because unmatched right
+      // rows (with nulls in the left columns) are interleaved in the output.
+      if (rightCollations == null) {
+        return null;
+      }
+      final ImmutableList.Builder<RelCollation> builder = ImmutableList.builder();
+      for (RelCollation collation : rightCollations) {
+        builder.add(RelCollations.shift(collation, leftFieldCount));
+      }
+      return builder.build();
+    }
+
+    if (leftCollations == null) {
+      return null;
+    }
     if (rightCollations == null) {
       return leftCollations;
     }
@@ -510,7 +531,6 @@ public class RelMdCollation
     final ImmutableList.Builder<RelCollation> builder = ImmutableList.builder();
     builder.addAll(leftCollations);
 
-    final int leftFieldCount = left.getRowType().getFieldCount();
     for (RelCollation collation : rightCollations) {
       builder.add(RelCollations.shift(collation, leftFieldCount));
     }

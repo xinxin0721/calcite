@@ -23,6 +23,10 @@ import org.apache.calcite.config.CalciteConnectionProperty;
 import org.apache.calcite.config.Lex;
 import org.apache.calcite.interpreter.Bindables;
 import org.apache.calcite.plan.RelOptPlanner;
+import org.apache.calcite.rel.RelFieldCollation;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.rules.CoreRules;
@@ -41,7 +45,15 @@ import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * Unit tests for the different Enumerable Join implementations.
@@ -274,6 +286,60 @@ class EnumerableJoinTest {
             "empid=150; name=Sebastian; dept_name=Sales; e_deptno=10; d_deptno=10");
   }
 
+  /** The test verifies if {@link EnumerableMergeJoin} can implement RIGHT and
+   * FULL joins with non-equi conditions: rows of a key group that do not
+   * satisfy the extra condition must still be emitted (with nulls) according
+   * to the outer join semantics. */
+  @Test void testSortMergeJoinRightFullWithNonEquiCondition() {
+    // build a rel equivalent to sql:
+    // select e.empid, d.name as dept
+    // from emps e right/full join depts d
+    // on e.deptno=d.deptno and e.empid > d.deptno * 10
+    // Note: explicit sort is used so EnumerableMergeJoin could actually work
+    for (JoinRelType joinType : new JoinRelType[] {JoinRelType.RIGHT, JoinRelType.FULL}) {
+      tester(false, new HrSchema())
+          .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+            planner.addRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
+            planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+          })
+          .withRel(builder -> builder
+              .scan("s", "emps")
+              .sort(builder.field("deptno"))
+              .scan("s", "depts")
+              .sort(builder.field("deptno"))
+              .join(joinType,
+                  builder.and(
+                      builder.equals(
+                          builder.field(2, 0, "deptno"),
+                          builder.field(2, 1, "deptno")),
+                      builder.getRexBuilder().makeCall(
+                          SqlStdOperatorTable.GREATER_THAN,
+                          builder.field(2, 0, "empid"),
+                          builder.getRexBuilder().makeCall(
+                              SqlStdOperatorTable.MULTIPLY,
+                              builder.literal(10),
+                              builder.field(2, 1, "deptno")))))
+              .project(
+                  builder.field(1, "emps", "empid"),
+                  builder.alias(builder.field(1, "depts", "name"), "dept_name"))
+              .build())
+          .explainHookContains("EnumerableMergeJoin") // We must have MergeJoin in the plan
+          .returnsUnordered(joinType == JoinRelType.RIGHT
+              ? new String[] {
+                  "empid=110; dept_name=Sales",
+                  "empid=150; dept_name=Sales",
+                  "empid=null; dept_name=Marketing",
+                  "empid=null; dept_name=HR"}
+              : new String[] {
+                  "empid=100; dept_name=null",
+                  "empid=110; dept_name=Sales",
+                  "empid=150; dept_name=Sales",
+                  "empid=200; dept_name=null",
+                  "empid=null; dept_name=Marketing",
+                  "empid=null; dept_name=HR"});
+    }
+  }
+
   /** Test case for
    * <a href="https://issues.apache.org/jira/browse/CALCITE-3846">[CALCITE-3846]
    * EnumerableMergeJoin: wrong comparison of composite key with null values</a>. */
@@ -290,6 +356,102 @@ class EnumerableJoinTest {
         "empid=48; empid0=48",
         "empid=4; empid0=4",
         "empid=4; empid0=8");
+  }
+
+  /** The test verifies that the planner does not claim collations for RIGHT
+   * and FULL merge joins that the actual output does not satisfy: the output
+   * of a RIGHT merge join is sorted on the right join keys (so a sort on the
+   * right key can be removed), while the output of a FULL merge join is not
+   * sorted on either side's keys (so a sort is still required). */
+  @Test void testMergeJoinRightFullCollation() {
+    // RIGHT join: the output is sorted on the right join keys, so the
+    // merge join can claim a collation on the right key (field 5 of the
+    // join output).
+    final AtomicReference<RelNode> planHolder = new AtomicReference<>();
+    tester(false, new HrSchema())
+        .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+          planner.addRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
+          planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+        })
+        .withHook(Hook.PLAN_BEFORE_IMPLEMENTATION,
+            (Consumer<RelRoot>) root -> planHolder.set(root.rel))
+        .withRel(builder -> builder
+            .scan("s", "emps")
+            .sort(builder.field("deptno"))
+            .scan("s", "depts")
+            .sort(builder.field("deptno"))
+            .join(JoinRelType.RIGHT,
+                builder.equals(
+                    builder.field(2, 0, "deptno"),
+                    builder.field(2, 1, "deptno")))
+            .project(
+                builder.field(1, "emps", "empid"),
+                builder.alias(builder.field(1, "depts", "name"), "dept_name"))
+            .build())
+        .returnsUnordered(
+            "empid=100; dept_name=Sales",
+            "empid=150; dept_name=Sales",
+            "empid=110; dept_name=Sales",
+            "empid=null; dept_name=Marketing",
+            "empid=null; dept_name=HR");
+    EnumerableMergeJoin join = findMergeJoin(planHolder.get());
+    final int rightKey =
+        join.analyzeCondition().rightKeys.get(0)
+            + join.getLeft().getRowType().getFieldCount();
+    assertThat("collation of RIGHT merge join must be on the right join key",
+        join.getTraitSet().getCollation().getFieldCollations(),
+        equalTo(Collections.singletonList(
+            new RelFieldCollation(rightKey, RelFieldCollation.Direction.ASCENDING,
+                RelFieldCollation.NullDirection.LAST))));
+
+    // FULL join: the output is not sorted on either side's join keys, so
+    // the merge join cannot claim any collation.
+    planHolder.set(null);
+    tester(false, new HrSchema())
+        .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+          planner.addRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
+          planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+        })
+        .withHook(Hook.PLAN_BEFORE_IMPLEMENTATION,
+            (Consumer<RelRoot>) root -> planHolder.set(root.rel))
+        .withRel(builder -> builder
+            .scan("s", "emps")
+            .sort(builder.field("deptno"))
+            .scan("s", "depts")
+            .sort(builder.field("deptno"))
+            .join(JoinRelType.FULL,
+                builder.equals(
+                    builder.field(2, 0, "deptno"),
+                    builder.field(2, 1, "deptno")))
+            .project(
+                builder.field(1, "emps", "empid"),
+                builder.alias(builder.field(1, "depts", "name"), "dept_name"))
+            .build())
+        .returnsUnordered(
+            "empid=100; dept_name=Sales",
+            "empid=150; dept_name=Sales",
+            "empid=110; dept_name=Sales",
+            "empid=200; dept_name=null",
+            "empid=null; dept_name=Marketing",
+            "empid=null; dept_name=HR");
+    join = findMergeJoin(planHolder.get());
+    assertThat("collation of FULL merge join must be empty",
+        join.getTraitSet().getCollation().getFieldCollations(),
+        equalTo(Collections.emptyList()));
+  }
+
+  private static EnumerableMergeJoin findMergeJoin(RelNode rel) {
+    final List<EnumerableMergeJoin> joins = new ArrayList<>();
+    new RelVisitor() {
+      @Override public void visit(RelNode node, int ordinal, RelNode parent) {
+        if (node instanceof EnumerableMergeJoin) {
+          joins.add((EnumerableMergeJoin) node);
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(rel);
+    assertThat("plan must contain an EnumerableMergeJoin", joins, hasSize(1));
+    return joins.get(0);
   }
 
   @Test void testMergeJoinLeftWithCompositeKeyAndNullValues() {
@@ -334,6 +496,40 @@ class EnumerableJoinTest {
         "empid=47",
         "empid=3",
         "empid=7");
+  }
+
+  @Test void testMergeJoinRightWithCompositeKeyAndNullValues() {
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        false,
+        JoinRelType.RIGHT,
+        "empid=110; empid0=110",
+        "empid=100; empid0=100",
+        "empid=null; empid0=150",
+        "empid=200; empid0=200");
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        true,
+        JoinRelType.RIGHT,
+        "empid=48; empid0=48",
+        "empid=null; empid0=47",
+        "empid=4; empid0=4");
+  }
+
+  @Test void testMergeJoinFullWithCompositeKeyAndNullValues() {
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        false,
+        JoinRelType.FULL,
+        "empid=110; empid0=110",
+        "empid=100; empid0=100",
+        "empid=null; empid0=150",
+        "empid=150; empid0=null",
+        "empid=200; empid0=200");
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        true,
+        JoinRelType.FULL,
+        "empid=48; empid0=48",
+        "empid=null; empid0=47",
+        "empid=47; empid0=null",
+        "empid=4; empid0=4");
   }
 
   private void checkMergeJoinWithCompositeKeyAndNullValues(boolean bigSchema, JoinRelType joinType,
