@@ -109,7 +109,11 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
     final List<RelCollation> collations =
         traits.getTraits(RelCollationTraitDef.INSTANCE);
     requireNonNull(collations, "collations");
-    checkArgument(!collations.isEmpty());
+    // A FULL merge join cannot claim any collation on its output: unmatched
+    // rows from both sides are emitted with null keys interleaved, so the
+    // output is sorted neither on the left nor on the right join keys.
+    checkArgument(!collations.isEmpty() || joinType == JoinRelType.FULL,
+        "merge join requires a collation trait");
     ImmutableIntList rightKeys = joinInfo.rightKeys
         .incr(left.getRowType().getFieldCount());
     // Currently it has very limited ability to represent the equivalent traits
@@ -117,7 +121,8 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
     // legit, but not yet supported:
     // SELECT * FROM foo JOIN bar ON foo.a = bar.c AND foo.b = bar.d;
     // MergeJoin has collation on [a, d], or [b, c]
-    if (!RelCollations.collationsContainKeysOrderless(collations, joinInfo.leftKeys)
+    if (!collations.isEmpty()
+        && !RelCollations.collationsContainKeysOrderless(collations, joinInfo.leftKeys)
         && !RelCollations.collationsContainKeysOrderless(collations, rightKeys)
         && !RelCollations.keysContainCollationsOrderless(joinInfo.leftKeys, collations)
         && !RelCollations.keysContainCollationsOrderless(rightKeys, collations)) {
@@ -227,6 +232,16 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
    */
   @Override public @Nullable Pair<RelTraitSet, List<RelTraitSet>> passThroughTraits(
       final RelTraitSet required) {
+    // The output of a FULL merge join is not sorted on either join key
+    // (unmatched rows from both sides are emitted with null keys interleaved),
+    // so no required collation can be satisfied.
+    if (joinType == JoinRelType.FULL) {
+      return null;
+    }
+    // The output of a RIGHT merge join is sorted on the right join keys, but
+    // not on the left join keys (unmatched right rows are emitted with null
+    // left keys interleaved).
+    final boolean leftCollationPreserved = joinType != JoinRelType.RIGHT;
     // Required collation keys can be subset or superset of merge join keys.
     RelCollation collation = getCollation(required);
     int leftInputFieldCount = left.getRowType().getFieldCount();
@@ -241,14 +256,14 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
     ImmutableBitSet rightKeySet = ImmutableBitSet.of(joinInfo.rightKeys)
         .shift(leftInputFieldCount);
 
-    if (reqKeySet.equals(leftKeySet)) {
+    if (leftCollationPreserved && reqKeySet.equals(leftKeySet)) {
       // if sort keys equal to left join keys, we can pass through all collations directly.
       Mappings.TargetMapping mapping = buildMapping(true);
       RelCollation rightCollation = collation.apply(mapping);
       return Pair.of(
           required, ImmutableList.of(required,
           required.replace(rightCollation)));
-    } else if (containsOrderless(leftKeys, collation)) {
+    } else if (leftCollationPreserved && containsOrderless(leftKeys, collation)) {
       // if sort keys are subset of left join keys, we can extend collations to make sure all join
       // keys are sorted.
       collation = extendCollation(collation, leftKeys);
@@ -257,7 +272,7 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
       return Pair.of(
           required, ImmutableList.of(required.replace(collation),
               required.replace(rightCollation)));
-    } else if (containsOrderless(collation, leftKeys)
+    } else if (leftCollationPreserved && containsOrderless(collation, leftKeys)
         && reqKeys.stream().allMatch(i -> i < leftInputFieldCount)) {
       // if sort keys are superset of left join keys, and left join keys is prefix of sort keys
       // (order not matter), also sort keys are all from left join input.
@@ -310,6 +325,13 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
 
   @Override public @Nullable Pair<RelTraitSet, List<RelTraitSet>> deriveTraits(
       final RelTraitSet childTraits, final int childId) {
+    // The output of a FULL merge join is not sorted on either join key, and
+    // the output of a RIGHT merge join is not sorted on the left join key
+    // (unmatched rows from the other side are emitted with null keys
+    // interleaved), so no collation can be derived to cover these cases.
+    if (joinType == JoinRelType.FULL || joinType == JoinRelType.RIGHT) {
+      return null;
+    }
     final int keyCount = joinInfo.leftKeys.size();
     RelCollation collation = getCollation(childTraits);
     final int colCount = collation.getFieldCollations().size();

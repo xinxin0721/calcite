@@ -27,6 +27,7 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.convert.ConverterRule;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinInfo;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
@@ -94,7 +95,17 @@ class EnumerableMergeJoinRule extends ConverterRule {
                   RelFieldCollation.NullDirection.LAST));
         }
         final RelCollation collation = RelCollations.of(fieldCollations);
-        collations.add(RelCollations.shift(collation, offset));
+        // The merge join output is only guaranteed to be sorted on the join
+        // keys of the left input for join types that do not interleave
+        // unmatched right rows (with null left keys), and vice versa:
+        // - RIGHT join output is sorted on the right join keys only;
+        // - FULL join output is not sorted on either join key.
+        final JoinRelType joinType = join.getJoinType();
+        if (ord.i == 0
+            ? joinType != JoinRelType.RIGHT && joinType != JoinRelType.FULL
+            : joinType != JoinRelType.FULL) {
+          collations.add(RelCollations.shift(collation, offset));
+        }
         traits = traits.replace(collation);
       }
       newInputs.add(convert(ord.e, traits));

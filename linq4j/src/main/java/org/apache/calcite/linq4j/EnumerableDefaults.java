@@ -2719,16 +2719,11 @@ public abstract class EnumerableDefaults {
       final Function2<TSource, @Nullable TInner, TResult> resultSelector,
       boolean generateNullsOnLeft,
       boolean generateNullsOnRight) {
-    if (generateNullsOnLeft) {
-      throw new UnsupportedOperationException(
-          "not implemented, mergeJoin with generateNullsOnLeft");
-    }
-    if (generateNullsOnRight) {
-      throw new UnsupportedOperationException(
-          "not implemented, mergeJoin with generateNullsOnRight");
-    }
+    final JoinType joinType = generateNullsOnLeft
+        ? (generateNullsOnRight ? JoinType.FULL : JoinType.RIGHT)
+        : (generateNullsOnRight ? JoinType.LEFT : JoinType.INNER);
     return mergeJoin(outer, inner, outerKeySelector, innerKeySelector, null, resultSelector,
-        JoinType.INNER, null, null);
+        joinType, null, null);
   }
 
   /**
@@ -2743,6 +2738,8 @@ public abstract class EnumerableDefaults {
     case SEMI:
     case ANTI:
     case LEFT:
+    case RIGHT:
+    case FULL:
       return true;
     default:
       return false;
@@ -2758,7 +2755,7 @@ public abstract class EnumerableDefaults {
       final Enumerable<TInner> inner,
       final Function1<TSource, TKey> outerKeySelector,
       final Function1<TInner, TKey> innerKeySelector,
-      final Function2<TSource, @Nullable TInner, TResult> resultSelector,
+      final Function2<@Nullable TSource, @Nullable TInner, TResult> resultSelector,
       final JoinType joinType,
       final @Nullable Comparator<TKey> comparator) {
     return mergeJoin(outer, inner, outerKeySelector, innerKeySelector, null, resultSelector,
@@ -2792,7 +2789,7 @@ public abstract class EnumerableDefaults {
       final Function1<TSource, TKey> outerKeySelector,
       final Function1<TInner, TKey> innerKeySelector,
       final @Nullable Predicate2<TSource, TInner> extraPredicate,
-      final Function2<TSource, @Nullable TInner, TResult> resultSelector,
+      final Function2<@Nullable TSource, @Nullable TInner, TResult> resultSelector,
       final JoinType joinType,
       final @Nullable Comparator<TKey> comparator,
       final @Nullable EqualityComparer<TKey> equalityComparer) {
@@ -4821,7 +4818,7 @@ public abstract class EnumerableDefaults {
     private final Function1<TInner, TKey> innerKeySelector;
     // extra predicate in case of non equi-join, in case of equi-join it will be null
     private final @Nullable Predicate2<TSource, TInner> extraPredicate;
-    private final Function2<TSource, @Nullable TInner, TResult> resultSelector;
+    private final Function2<@Nullable TSource, @Nullable TInner, TResult> resultSelector;
     private final JoinType joinType;
     // key comparator, possibly null (Comparable#compareTo to be used in that case)
     private final @Nullable Comparator<TKey> comparator;
@@ -4831,6 +4828,9 @@ public abstract class EnumerableDefaults {
     private @Nullable Enumerator<TResult> results = null;
     // used for LEFT/ANTI join: if right input is over, all remaining elements from left are results
     private boolean remainingLeft;
+    // used for RIGHT/FULL join: if left input is over, all remaining elements
+    // from right are results
+    private boolean remainingRight;
     private TResult current = (TResult) DUMMY;
 
     @SuppressWarnings("method.invocation.invalid")
@@ -4839,7 +4839,7 @@ public abstract class EnumerableDefaults {
         Function1<TSource, TKey> outerKeySelector,
         Function1<TInner, TKey> innerKeySelector,
         @Nullable Predicate2<TSource, TInner> extraPredicate,
-        Function2<TSource, @Nullable TInner, TResult> resultSelector,
+        Function2<@Nullable TSource, @Nullable TInner, TResult> resultSelector,
         JoinType joinType,
         @Nullable Comparator<TKey> comparator,
         @Nullable EqualityComparer<TKey> equalityComparer) {
@@ -4870,28 +4870,43 @@ public abstract class EnumerableDefaults {
     }
 
     /** Returns whether the left enumerator was successfully advanced to the next
-     * element, and it does not have a null key (except for LEFT join, that needs to process
-     * all elements from left. */
+     * element, and it does not have a null key (except for LEFT and FULL joins, that need
+     * to process all elements from left, including the ones with null keys). */
     private boolean leftMoveNext() {
       return getLeftEnumerator().moveNext()
-          && (joinType == JoinType.LEFT
+          && (joinType == JoinType.LEFT || joinType == JoinType.FULL
               || outerKeySelector.apply(getLeftEnumerator().current()) != null);
     }
 
     /** Returns whether the right enumerator was successfully advanced to the
-     * next element, and it does not have a null key. */
+     * next element, and it does not have a null key (except for RIGHT and FULL joins,
+     * that need to process all elements from right, including the ones with null keys). */
     private boolean rightMoveNext() {
       return getRightEnumerator().moveNext()
-          && innerKeySelector.apply(getRightEnumerator().current()) != null;
+          && (joinType == JoinType.RIGHT || joinType == JoinType.FULL
+              || innerKeySelector.apply(getRightEnumerator().current()) != null);
     }
 
-    private boolean isLeftOrAntiJoin() {
-      return joinType == JoinType.LEFT || joinType == JoinType.ANTI;
+    /** Returns whether rows of the left input that do not match any right row
+     * must be emitted as results (paired with a null right row). */
+    private boolean emitsUnmatchedLeft() {
+      return joinType == JoinType.LEFT || joinType == JoinType.ANTI
+          || joinType == JoinType.FULL;
+    }
+
+    /** Returns whether rows of the right input that do not match any left row
+     * must be emitted as results (paired with a null left row). */
+    private boolean emitsUnmatchedRight() {
+      return joinType == JoinType.RIGHT || joinType == JoinType.FULL;
     }
 
     private void start() {
-      if (isLeftOrAntiJoin()) {
+      if (joinType == JoinType.LEFT || joinType == JoinType.ANTI) {
         startLeftOrAntiJoin();
+      } else if (joinType == JoinType.RIGHT) {
+        startRightJoin();
+      } else if (joinType == JoinType.FULL) {
+        startFullJoin();
       } else {
         // joinType INNER or SEMI
         if (!leftMoveNext() || !rightMoveNext() || !advance()) {
@@ -4911,6 +4926,42 @@ public abstract class EnumerableDefaults {
           if (!advance()) {
             finish();
           }
+        }
+      }
+    }
+
+    private void startRightJoin() {
+      if (!rightMoveNext()) {
+        finish();
+      } else {
+        if (!leftMoveNext()) {
+          // left input is empty (or only has null keys, which never match):
+          // all remaining items in right are results for right join
+          remainingRight = true;
+        } else {
+          if (!advance()) {
+            finish();
+          }
+        }
+      }
+    }
+
+    private void startFullJoin() {
+      final boolean leftHasElements = leftMoveNext();
+      final boolean rightHasElements = rightMoveNext();
+      if (!leftHasElements) {
+        if (rightHasElements) {
+          // left input is empty: all items in right are results for full join
+          remainingRight = true;
+        } else {
+          finish();
+        }
+      } else if (!rightHasElements) {
+        // right input is empty: all items in left are results for full join
+        remainingLeft = true;
+      } else {
+        if (!advance()) {
+          finish();
         }
       }
     }
@@ -4946,8 +4997,20 @@ public abstract class EnumerableDefaults {
         // iterate until finding matching keys (or ANTI join results)
         for (;;) {
           // mergeJoin assumes inputs sorted in ascending order with nulls last,
-          // if we reach a null key, we are done.
+          // if we reach a null key, no more matches can be found on that input.
           if (leftKey == null || rightKey == null) {
+            if (joinType == JoinType.FULL) {
+              // all remaining items in both inputs are results for full join
+              remainingLeft = true;
+              remainingRight = true;
+              return true;
+            }
+            if (joinType == JoinType.RIGHT) {
+              // all remaining items in right are results for right join
+              // (remaining items in left have null keys, so they cannot match)
+              remainingRight = true;
+              return true;
+            }
             if (joinType == JoinType.LEFT || (joinType == JoinType.ANTI && leftKey != null)) {
               // all remaining items in left are results for left/anti join
               remainingLeft = true;
@@ -4968,10 +5031,16 @@ public abstract class EnumerableDefaults {
             break;
           }
           if (c < 0) {
-            if (isLeftOrAntiJoin()) {
+            if (emitsUnmatchedLeft()) {
               // left (and all other items with the same key) are results for left/anti join
+              // (and for full join too)
               if (!advanceLeft(left, leftKey)) {
-                done = true;
+                if (joinType == JoinType.FULL) {
+                  // left input is over: all remaining items in right are results
+                  remainingRight = true;
+                } else {
+                  done = true;
+                }
               }
               results =
                   new CartesianProductJoinEnumerator<>(resultSelector,
@@ -4980,14 +5049,36 @@ public abstract class EnumerableDefaults {
               return true;
             }
             if (!getLeftEnumerator().moveNext()) {
+              if (joinType == JoinType.RIGHT) {
+                // left input is over: all remaining items in right are results
+                remainingRight = true;
+                return true;
+              }
               done = true;
               return false;
             }
             left = getLeftEnumerator().current();
             leftKey = outerKeySelector.apply(left);
           } else {
+            if (emitsUnmatchedRight()) {
+              // right (and all other items with the same key) are results for
+              // right/full join
+              if (!advanceRight(right, rightKey)) {
+                if (joinType == JoinType.FULL) {
+                  // right input is over: all remaining items in left are results
+                  remainingLeft = true;
+                } else {
+                  done = true;
+                }
+              }
+              results =
+                  new CartesianProductJoinEnumerator<>(resultSelector,
+                      Linq4j.enumerator(Collections.singletonList(null)),
+                      Linq4j.enumerator(rights));
+              return true;
+            }
             if (!getRightEnumerator().moveNext()) {
-              if (isLeftOrAntiJoin()) {
+              if (emitsUnmatchedLeft()) {
                 // all remaining items in left are results for left/anti join
                 remainingLeft = true;
                 return true;
@@ -5000,13 +5091,22 @@ public abstract class EnumerableDefaults {
           }
         }
 
-        if (!advanceLeft(left, leftKey)) {
+        final boolean leftHasMore = advanceLeft(left, leftKey);
+        final boolean rightHasMore = advanceRight(right, rightKey);
+        if (!leftHasMore && !rightHasMore) {
           done = true;
-        }
-
-        if (!advanceRight(right, rightKey)) {
-          if (!done && isLeftOrAntiJoin()) {
-            // all remaining items in left are results for left/anti join
+        } else if (!leftHasMore) {
+          if (emitsUnmatchedRight()) {
+            // left input is over: all remaining items in right are results
+            // for right/full join
+            remainingRight = true;
+          } else {
+            done = true;
+          }
+        } else if (!rightHasMore) {
+          if (emitsUnmatchedLeft()) {
+            // right input is over: all remaining items in left are results
+            // for left/anti/full join
             remainingLeft = true;
           } else {
             done = true;
@@ -5032,13 +5132,53 @@ public abstract class EnumerableDefaults {
                   Linq4j.enumerator(rights));
         } else {
           // we must verify the non equi-join predicate, use nested loop join for that
-          results =
-              nestedLoopJoin(Linq4j.asEnumerable(lefts),
-                  Linq4j.asEnumerable(rights), extraPredicate, resultSelector,
-                  joinType).enumerator();
+          if (joinType == JoinType.RIGHT || joinType == JoinType.FULL) {
+            results = extraPredicateGroupResults();
+          } else {
+            results =
+                nestedLoopJoin(Linq4j.asEnumerable(lefts),
+                    Linq4j.asEnumerable(rights), extraPredicate, resultSelector,
+                    joinType).enumerator();
+          }
         }
         return true;
       }
+    }
+
+    /** Evaluates the extra predicate on every pair of the current (same-key)
+     * groups for RIGHT / FULL join: emits every matching pair, and then the
+     * rows of the groups that did not participate in any match, paired with
+     * null according to the outer join semantics. */
+    private Enumerator<TResult> extraPredicateGroupResults() {
+      final Predicate2<TSource, TInner> predicate =
+          requireNonNull(extraPredicate, "extraPredicate");
+      final List<TResult> groupResults = new ArrayList<>();
+      final boolean[] leftMatched = new boolean[lefts.size()];
+      final boolean[] rightMatched = new boolean[rights.size()];
+      for (int i = 0; i < lefts.size(); i++) {
+        final TSource leftRow = lefts.get(i);
+        for (int j = 0; j < rights.size(); j++) {
+          final TInner rightRow = rights.get(j);
+          if (predicate.apply(leftRow, rightRow)) {
+            leftMatched[i] = true;
+            rightMatched[j] = true;
+            groupResults.add(resultSelector.apply(leftRow, rightRow));
+          }
+        }
+      }
+      if (joinType == JoinType.FULL) {
+        for (int i = 0; i < lefts.size(); i++) {
+          if (!leftMatched[i]) {
+            groupResults.add(resultSelector.apply(lefts.get(i), null));
+          }
+        }
+      }
+      for (int j = 0; j < rights.size(); j++) {
+        if (!rightMatched[j]) {
+          groupResults.add(resultSelector.apply(null, rights.get(j)));
+        }
+      }
+      return Linq4j.enumerator(groupResults);
     }
 
 
@@ -5057,9 +5197,10 @@ public abstract class EnumerableDefaults {
       while (getLeftEnumerator().moveNext()) {
         left = getLeftEnumerator().current();
         TKey leftKey2 = outerKeySelector.apply(left);
-        if (leftKey2 == null && joinType != JoinType.LEFT) {
+        if (leftKey2 == null && joinType != JoinType.LEFT && joinType != JoinType.FULL) {
           // mergeJoin assumes inputs sorted in ascending order with nulls last,
-          // if we reach a null key, we are done (except LEFT join, that needs to process LHS fully)
+          // if we reach a null key, we are done (except LEFT and FULL joins,
+          // that need to process LHS fully)
           break;
         }
         if (!compareEquals(leftKey, leftKey2)) {
@@ -5084,9 +5225,10 @@ public abstract class EnumerableDefaults {
       while (getRightEnumerator().moveNext()) {
         right = getRightEnumerator().current();
         TKey rightKey2 = innerKeySelector.apply(right);
-        if (rightKey2 == null) {
+        if (rightKey2 == null && joinType != JoinType.RIGHT && joinType != JoinType.FULL) {
           // mergeJoin assumes inputs sorted in ascending order with nulls last,
-          // if we reach a null key, we are done
+          // if we reach a null key, we are done (except RIGHT and FULL joins,
+          // that need to process RHS fully)
           break;
         }
         if (!compareEquals(rightKey, rightKey2)) {
@@ -5118,6 +5260,16 @@ public abstract class EnumerableDefaults {
           current = resultSelector.apply(getLeftEnumerator().current(), null);
           if (!leftMoveNext()) {
             remainingLeft = false;
+            if (!remainingRight) {
+              done = true;
+            }
+          }
+          return true;
+        }
+        if (remainingRight) {
+          current = resultSelector.apply(null, getRightEnumerator().current());
+          if (!rightMoveNext()) {
+            remainingRight = false;
             done = true;
           }
           return true;
@@ -5136,6 +5288,7 @@ public abstract class EnumerableDefaults {
       results = null;
       current = (TResult) DUMMY;
       remainingLeft = false;
+      remainingRight = false;
       if (leftEnumerator != null) {
         leftEnumerator.reset();
       }

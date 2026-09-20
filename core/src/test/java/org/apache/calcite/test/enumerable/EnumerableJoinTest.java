@@ -43,6 +43,10 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 import java.util.function.Consumer;
 
+import static org.hamcrest.CoreMatchers.allOf;
+import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.not;
+
 /**
  * Unit tests for the different Enumerable Join implementations.
  */
@@ -334,6 +338,117 @@ class EnumerableJoinTest {
         "empid=47",
         "empid=3",
         "empid=7");
+  }
+
+  @Test void testMergeJoinRightWithCompositeKeyAndNullValues() {
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        false,
+        JoinRelType.RIGHT,
+        "empid=110; empid0=110",
+        "empid=100; empid0=100",
+        "empid=null; empid0=150",
+        "empid=200; empid0=200");
+  }
+
+  @Test void testMergeJoinFullWithCompositeKeyAndNullValues() {
+    checkMergeJoinWithCompositeKeyAndNullValues(
+        false,
+        JoinRelType.FULL,
+        "empid=110; empid0=110",
+        "empid=100; empid0=100",
+        "empid=null; empid0=150",
+        "empid=150; empid0=null",
+        "empid=200; empid0=200");
+  }
+
+  /** The test verifies that {@link EnumerableMergeJoin} implements a RIGHT
+   * join with non-equi conditions: all right rows are preserved, and left
+   * rows of a matched key group that do not satisfy the extra condition are
+   * dropped. */
+  @Test void testSortMergeJoinRightWithNonEquiCondition() {
+    tester(false, new HrSchema())
+        .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+          planner.addRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
+          planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+        })
+        .withRel(builder -> builder
+            // build a rel equivalent to sql:
+            // select e.empid, d.name
+            // from emps e right join depts d
+            // on e.deptno = d.deptno and e.empid > 100
+            // Note: explicit sort is used so EnumerableMergeJoin could actually work
+            .scan("s", "emps")
+            .sort(builder.field("deptno"))
+            .scan("s", "depts")
+            .sort(builder.field("deptno"))
+            .join(JoinRelType.RIGHT,
+                builder.and(
+                    builder.equals(
+                        builder.field(2, 0, "deptno"),
+                        builder.field(2, 1, "deptno")),
+                    builder.call(SqlStdOperatorTable.GREATER_THAN,
+                        builder.field(2, 0, "empid"),
+                        builder.literal(100))))
+            .project(
+                builder.field(1, "emps", "empid"),
+                builder.field(1, "depts", "name"))
+            .build())
+        // It is important that we have MergeJoin (and no other join) in the plan
+        .explainHookMatches(
+            allOf(containsString("EnumerableMergeJoin"),
+                not(containsString("EnumerableHashJoin")),
+                not(containsString("EnumerableNestedLoopJoin"))))
+        .returnsUnordered(
+            "empid=150; name=Sales",
+            "empid=110; name=Sales",
+            "empid=null; name=Marketing",
+            "empid=null; name=HR");
+  }
+
+  /** The test verifies that {@link EnumerableMergeJoin} implements a FULL
+   * join with non-equi conditions: rows of both sides are preserved, and rows
+   * of a matched key group that do not satisfy the extra condition are
+   * emitted with nulls on the other side. */
+  @Test void testSortMergeJoinFullWithNonEquiCondition() {
+    tester(false, new HrSchema())
+        .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+          planner.addRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
+          planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+        })
+        .withRel(builder -> builder
+            // build a rel equivalent to sql:
+            // select e.empid, d.name
+            // from emps e full join depts d
+            // on e.deptno = d.deptno and e.empid > 100
+            // Note: explicit sort is used so EnumerableMergeJoin could actually work
+            .scan("s", "emps")
+            .sort(builder.field("deptno"))
+            .scan("s", "depts")
+            .sort(builder.field("deptno"))
+            .join(JoinRelType.FULL,
+                builder.and(
+                    builder.equals(
+                        builder.field(2, 0, "deptno"),
+                        builder.field(2, 1, "deptno")),
+                    builder.call(SqlStdOperatorTable.GREATER_THAN,
+                        builder.field(2, 0, "empid"),
+                        builder.literal(100))))
+            .project(
+                builder.field(1, "emps", "empid"),
+                builder.field(1, "depts", "name"))
+            .build())
+        // It is important that we have MergeJoin (and no other join) in the plan
+        .explainHookMatches(
+            allOf(containsString("EnumerableMergeJoin"),
+                not(containsString("EnumerableHashJoin")),
+                not(containsString("EnumerableNestedLoopJoin"))))
+        .returnsUnordered(
+            "empid=150; name=Sales",
+            "empid=110; name=Sales",
+            "empid=100; name=null",
+            "empid=200; name=null",
+            "empid=null; name=Marketing",
+            "empid=null; name=HR");
   }
 
   private void checkMergeJoinWithCompositeKeyAndNullValues(boolean bigSchema, JoinRelType joinType,

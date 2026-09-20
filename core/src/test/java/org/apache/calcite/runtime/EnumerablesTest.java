@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -71,6 +72,10 @@ class EnumerablesTest {
       (e, d) -> e.deptno == d.deptno;
   private static final Predicate2<Dept, Emp> DEPT_EMP_EQUAL_DEPTNO =
       (d, e) -> d.deptno == e.deptno;
+
+  private static final Function2<Emp, Emp, String> EMP_PAIR_TO_STRING =
+      (v0, v1) -> (v0 == null ? "null" : v0.deptno) + "-"
+          + (v1 == null ? "null" : v1.deptno);
 
   @Test void testSemiJoinEmp() {
     assertThat(
@@ -392,6 +397,249 @@ class EnumerablesTest {
         (v0, v1) -> String.valueOf(v0),
         joinType,
         null);
+  }
+
+  @Test void testMergeJoinRight() {
+    // Matching keys at start
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 3, 4), newArrayList(1, 4), JoinType.RIGHT).toList(),
+        hasToString("[1-1, 4-4]"));
+    // Matching key at start and end of left, not of right
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 4), newArrayList(1, 3, 4), JoinType.RIGHT).toList(),
+        hasToString("[1-1, null-3, 4-4]"));
+    // No overlap: all right rows are emitted with null left
+    assertThat(
+        mergeJoinPairs(newArrayList(0, 2, 4), newArrayList(1, 3, 5), JoinType.RIGHT).toList(),
+        hasToString("[null-1, null-3, null-5]"));
+    // Left empty
+    assertThat(
+        mergeJoinPairs(new ArrayList<>(), newArrayList(1, 3), JoinType.RIGHT).toList(),
+        hasToString("[null-1, null-3]"));
+    // Right empty
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2), new ArrayList<>(), JoinType.RIGHT).toList(),
+        hasToString("[]"));
+    // Both empty
+    assertThat(
+        mergeJoinPairs(new ArrayList<>(), new ArrayList<>(), JoinType.RIGHT).toList(),
+        hasToString("[]"));
+    // Duplicated keys on both sides produce the full cartesian product per key
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 1, 3), newArrayList(1, 1, 1, 3, 3), JoinType.RIGHT)
+            .toList(),
+        hasToString("[1-1, 1-1, 1-1, 1-1, 1-1, 1-1, 3-3, 3-3]"));
+    // Left input is exhausted first
+    assertThat(
+        mergeJoinPairs(newArrayList(1), newArrayList(1, 2, 3), JoinType.RIGHT).toList(),
+        hasToString("[1-1, null-2, null-3]"));
+    // Right input is exhausted first: remaining left rows are dropped
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2, 3), newArrayList(2), JoinType.RIGHT).toList(),
+        hasToString("[2-2]"));
+    // Alternating matched and unmatched keys
+    assertThat(
+        mergeJoinPairs(newArrayList(2, 3), newArrayList(1, 2), JoinType.RIGHT).toList(),
+        hasToString("[null-1, 2-2]"));
+    // Null keys (at the end of the inputs) never match, but right rows with
+    // null keys are emitted with null left
+    assertThat(
+        mergeJoinPairs(newArrayList(1, null), newArrayList(1, null), JoinType.RIGHT).toList(),
+        hasToString("[1-1, null-null]"));
+    assertThat(
+        mergeJoinPairs(newArrayList((Integer) null), newArrayList(1), JoinType.RIGHT).toList(),
+        hasToString("[null-1]"));
+    assertThat(
+        mergeJoinPairs(newArrayList(1), newArrayList((Integer) null), JoinType.RIGHT).toList(),
+        hasToString("[null-null]"));
+    assertThat(
+        mergeJoinPairs(newArrayList((Integer) null), newArrayList((Integer) null),
+            JoinType.RIGHT).toList(),
+        hasToString("[null-null]"));
+  }
+
+  @Test void testMergeJoinFull() {
+    // Matching keys at start
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 3, 4), newArrayList(1, 4), JoinType.FULL).toList(),
+        hasToString("[1-1, 3-null, 4-4]"));
+    // Matching key at start and end of left, not of right
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 4), newArrayList(1, 3, 4), JoinType.FULL).toList(),
+        hasToString("[1-1, null-3, 4-4]"));
+    // No overlap: rows from both sides are emitted with nulls on the other side
+    assertThat(
+        mergeJoinPairs(newArrayList(0, 2, 4), newArrayList(1, 3, 5), JoinType.FULL).toList(),
+        hasToString("[0-null, null-1, 2-null, null-3, 4-null, null-5]"));
+    // Left empty
+    assertThat(
+        mergeJoinPairs(new ArrayList<>(), newArrayList(1, 3), JoinType.FULL).toList(),
+        hasToString("[null-1, null-3]"));
+    // Right empty
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2), new ArrayList<>(), JoinType.FULL).toList(),
+        hasToString("[1-null, 2-null]"));
+    // Both empty
+    assertThat(
+        mergeJoinPairs(new ArrayList<>(), new ArrayList<>(), JoinType.FULL).toList(),
+        hasToString("[]"));
+    // Duplicated keys on both sides produce the full cartesian product per key
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 1, 3), newArrayList(1, 1, 1, 3, 3), JoinType.FULL)
+            .toList(),
+        hasToString("[1-1, 1-1, 1-1, 1-1, 1-1, 1-1, 3-3, 3-3]"));
+    // Left input is exhausted first
+    assertThat(
+        mergeJoinPairs(newArrayList(1), newArrayList(1, 2, 3), JoinType.FULL).toList(),
+        hasToString("[1-1, null-2, null-3]"));
+    // Right input is exhausted first
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2, 3), newArrayList(2), JoinType.FULL).toList(),
+        hasToString("[1-null, 2-2, 3-null]"));
+    // Alternating matched and unmatched keys
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2, 4, 5), newArrayList(1, 3, 4, 6), JoinType.FULL)
+            .toList(),
+        hasToString("[1-1, 2-null, null-3, 4-4, 5-null, null-6]"));
+    // Null keys (at the end of the inputs) never match, but rows with null
+    // keys from both sides are emitted with nulls on the other side
+    assertThat(
+        mergeJoinPairs(newArrayList(1, null), newArrayList(1, null), JoinType.FULL).toList(),
+        hasToString("[1-1, null-null, null-null]"));
+    assertThat(
+        mergeJoinPairs(newArrayList((Integer) null), newArrayList(1), JoinType.FULL).toList(),
+        hasToString("[null-null, null-1]"));
+    assertThat(
+        mergeJoinPairs(newArrayList(1), newArrayList((Integer) null), JoinType.FULL).toList(),
+        hasToString("[1-null, null-null]"));
+    assertThat(
+        mergeJoinPairs(newArrayList((Integer) null), newArrayList((Integer) null),
+            JoinType.FULL).toList(),
+        hasToString("[null-null, null-null]"));
+  }
+
+  @Test void testMergeJoinRightFullWithPredicate() {
+    final List<Emp> left =
+        Arrays.asList(new Emp(10, "A"), new Emp(10, "B"), new Emp(20, "C"));
+    final List<Dept> right =
+        Arrays.asList(new Dept(10, "X"), new Dept(10, "Y"), new Dept(30, "Z"));
+    // Within the key-10 group, only the (A, X) pair satisfies the extra
+    // predicate, so the other rows of the group are emitted as unmatched
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(left),
+            Linq4j.asEnumerable(right),
+            e -> e.deptno,
+            d -> d.deptno,
+            (e, d) -> "A".equals(e.name) && "X".equals(d.name),
+            (v0, v1) -> (v0 == null ? null : v0.name) + "-" + (v1 == null ? null : v1.name),
+            JoinType.RIGHT, null, null).toList(),
+        hasToString("[A-X, null-Y, null-Z]"));
+    assertThat(
+        EnumerableDefaults.mergeJoin(
+            Linq4j.asEnumerable(left),
+            Linq4j.asEnumerable(right),
+            e -> e.deptno,
+            d -> d.deptno,
+            (e, d) -> "A".equals(e.name) && "X".equals(d.name),
+            (v0, v1) -> (v0 == null ? null : v0.name) + "-" + (v1 == null ? null : v1.name),
+            JoinType.FULL, null, null).toList(),
+        hasToString("[A-X, B-null, null-Y, C-null, null-Z]"));
+    // No pair of a matched key group satisfies the extra predicate
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2), newArrayList(1, 2), JoinType.RIGHT,
+            (v0, v1) -> false).toList(),
+        hasToString("[null-1, null-2]"));
+    assertThat(
+        mergeJoinPairs(newArrayList(1, 2), newArrayList(1, 2), JoinType.FULL,
+            (v0, v1) -> false).toList(),
+        hasToString("[1-null, null-1, 2-null, null-2]"));
+  }
+
+  /** The results of the merge join for RIGHT and FULL joins must be the same
+   * (as a multiset) as the results of the nested loop join on the same
+   * inputs, including duplicated keys, unmatched rows on both sides, empty
+   * inputs, null keys and extra (non equi-join) predicates. */
+  @Test void testMergeJoinRightFullAgainstNestedLoopJoin() {
+    final List<List<Integer>> keyLists = Arrays.asList(
+        Collections.<Integer>emptyList(),
+        Arrays.asList(1),
+        Arrays.asList(1, 2, 3),
+        Arrays.asList(2, 4),
+        Arrays.asList(1, 1, 3),
+        Arrays.asList(2, 2, 2),
+        Arrays.asList(3, 3, 3, 3),
+        Collections.singletonList(null),
+        Arrays.asList(1, null),
+        Arrays.asList(2, null, null));
+    final List<Predicate2<Emp, Emp>> extraPredicates = Arrays.asList(
+        null,
+        (e, d) -> (e.deptno + d.deptno) % 2 == 0,
+        (e, d) -> e.deptno < d.deptno);
+    for (JoinType joinType : Arrays.asList(JoinType.RIGHT, JoinType.FULL)) {
+      for (List<Integer> leftKeys : keyLists) {
+        for (List<Integer> rightKeys : keyLists) {
+          final List<Emp> left = toEmps(leftKeys);
+          final List<Emp> right = toEmps(rightKeys);
+          for (Predicate2<Emp, Emp> extraPredicate : extraPredicates) {
+            final List<String> mergeJoinResult =
+                EnumerableDefaults.mergeJoin(
+                    Linq4j.asEnumerable(left),
+                    Linq4j.asEnumerable(right),
+                    e -> e.name,
+                    e -> e.name,
+                    extraPredicate,
+                    EMP_PAIR_TO_STRING,
+                    joinType,
+                    null, null).toList();
+            final List<String> nestedLoopResult =
+                EnumerableDefaults.nestedLoopJoin(
+                    Linq4j.asEnumerable(left),
+                    Linq4j.asEnumerable(right),
+                    (e, d) -> e.name != null && d.name != null && e.name.equals(d.name)
+                        && (extraPredicate == null || extraPredicate.apply(e, d)),
+                    EMP_PAIR_TO_STRING,
+                    joinType).toList();
+            assertThat("joinType=" + joinType + ", left=" + leftKeys + ", right=" + rightKeys
+                    + ", extraPredicate=" + extraPredicates.indexOf(extraPredicate),
+                sorted(mergeJoinResult), equalTo(sorted(nestedLoopResult)));
+          }
+        }
+      }
+    }
+  }
+
+  private static List<Emp> toEmps(List<Integer> keys) {
+    final List<Emp> emps = new ArrayList<>(keys.size());
+    for (int i = 0; i < keys.size(); i++) {
+      final Integer key = keys.get(i);
+      emps.add(new Emp(i, key == null ? null : "k" + key));
+    }
+    return emps;
+  }
+
+  private static List<String> sorted(List<String> list) {
+    final List<String> sorted = new ArrayList<>(list);
+    Collections.sort(sorted);
+    return sorted;
+  }
+
+  private static Enumerable<String> mergeJoinPairs(List<Integer> list0, List<Integer> list1,
+      JoinType joinType) {
+    return mergeJoinPairs(list0, list1, joinType, null);
+  }
+
+  private static Enumerable<String> mergeJoinPairs(List<Integer> list0, List<Integer> list1,
+      JoinType joinType, Predicate2<Integer, Integer> extraPredicate) {
+    return EnumerableDefaults.mergeJoin(
+        Linq4j.asEnumerable(list0),
+        Linq4j.asEnumerable(list1),
+        Functions.identitySelector(),
+        Functions.identitySelector(),
+        extraPredicate,
+        (v0, v1) -> String.valueOf(v0) + "-" + String.valueOf(v1),
+        joinType,
+        null, null);
   }
 
   @Test void testMergeJoinWithPredicate() {

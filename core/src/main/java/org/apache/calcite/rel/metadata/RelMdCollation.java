@@ -498,6 +498,26 @@ public class RelMdCollation
     if (!joinType.projectsRight()) {
       return leftCollations;
     }
+    final int leftFieldCount = left.getRowType().getFieldCount();
+    if (joinType == JoinRelType.FULL) {
+      // Unmatched rows from both sides are emitted with null keys interleaved,
+      // so the output of a FULL merge join is sorted neither on the left nor
+      // on the right join keys.
+      return ImmutableList.of();
+    }
+    if (joinType == JoinRelType.RIGHT) {
+      // Unmatched right rows are emitted with null left keys interleaved, so
+      // only the collations of the right input are preserved.
+      final ImmutableList<RelCollation> rightCollations = mq.collations(right);
+      if (rightCollations == null) {
+        return ImmutableList.of();
+      }
+      final ImmutableList.Builder<RelCollation> builder = ImmutableList.builder();
+      for (RelCollation collation : rightCollations) {
+        builder.add(RelCollations.shift(collation, leftFieldCount));
+      }
+      return builder.build();
+    }
     if (leftCollations == null) {
       return null;
     }
@@ -510,7 +530,6 @@ public class RelMdCollation
     final ImmutableList.Builder<RelCollation> builder = ImmutableList.builder();
     builder.addAll(leftCollations);
 
-    final int leftFieldCount = left.getRowType().getFieldCount();
     for (RelCollation collation : rightCollations) {
       builder.add(RelCollations.shift(collation, leftFieldCount));
     }
