@@ -4892,8 +4892,8 @@ public class JdbcTest {
   @Test void testLagIgnoreNulls() {
     final String sql = "select\n"
         + "  lag(rn, expected, 42) ignore nulls over (w) l,\n"
-        + "  lead(rn, expected) over (w),\n"
-        + "  lead(rn, expected) over (order by expected)\n"
+        + "  lead(rn, expected) over (w) r,\n"
+        + "  lead(rn, expected) over (order by expected) r2\n"
         + "from (values"
         + "  (1,0,1),\n"
         + "  (2,0,1),\n"
@@ -4907,7 +4907,124 @@ public class JdbcTest {
         + "  (8,1,4)) as t(rn,val,expected)\n"
         + "window w as (order by rn)";
     CalciteAssert.that().query(sql)
-        .throws_("IGNORE NULLS not supported");
+        .typeIs("[L INTEGER NOT NULL, R INTEGER, R2 INTEGER]")
+        .returnsUnordered(
+            "L=42; R=2; R2=2",
+            "L=1; R=2; R2=2",
+            "L=2; R=3; R2=3",
+            "L=2; R=5; R2=5",
+            "L=2; R=7; R2=null",
+            "L=2; R=8; R2=7",
+            "L=3; R=null; R2=8",
+            "L=3; R=null; R2=null",
+            "L=4; R=null; R2=null",
+            "L=6; R=null; R2=null");
+  }
+
+  /**
+   * Tests LEAD and LAG functions with IGNORE NULLS, an offset that is only
+   * known at runtime and a default value. The nullness of columns other
+   * than the first argument must not affect which rows are skipped.
+   */
+  @Test void testLeadLagIgnoreNullsDynamicOffset() {
+    final String sql = "select id,\n"
+        + "  lead(v, o, -1) ignore nulls over (order by id) ld,\n"
+        + "  lag(v, o, -1) ignore nulls over (order by id) lg,\n"
+        + "  lag(w, 1, -1) ignore nulls over (order by id) lw\n"
+        + "from (values"
+        + "  (1,10,1,cast(null as int)),\n"
+        + "  (2,cast(null as int),1,100),\n"
+        + "  (3,30,2,cast(null as int)),\n"
+        + "  (4,cast(null as int),1,100),\n"
+        + "  (5,50,1,cast(null as int))) as t(id,v,o,w)";
+    CalciteAssert.that().query(sql)
+        .typeIs(
+            "[ID INTEGER NOT NULL, LD INTEGER NOT NULL, LG INTEGER NOT NULL,"
+                + " LW INTEGER NOT NULL]")
+        .returnsUnordered(
+            "ID=1; LD=30; LG=-1; LW=-1",
+            "ID=2; LD=30; LG=10; LW=-1",
+            "ID=3; LD=-1; LG=-1; LW=100",
+            "ID=4; LD=50; LG=30; LW=100",
+            "ID=5; LD=-1; LG=30; LW=100");
+  }
+
+  /**
+   * Tests LEAD and LAG functions with IGNORE NULLS when every value is
+   * null: the default value is used, or null when no default is given.
+   */
+  @Test void testLeadLagIgnoreNullsAllNull() {
+    final String sql = "select id,\n"
+        + "  lead(v, 1, 42) ignore nulls over (order by id) ld,\n"
+        + "  lag(v) ignore nulls over (order by id) lg\n"
+        + "from (values"
+        + "  (1,cast(null as int)),\n"
+        + "  (2,cast(null as int))) as t(id,v)";
+    CalciteAssert.that().query(sql)
+        .typeIs("[ID INTEGER NOT NULL, LD INTEGER NOT NULL, LG INTEGER]")
+        .returnsUnordered(
+            "ID=1; LD=42; LG=null",
+            "ID=2; LD=42; LG=null");
+  }
+
+  /**
+   * Tests FIRST_VALUE, LAST_VALUE and NTH_VALUE functions with IGNORE NULLS
+   * over a sliding window frame, mixed with RESPECT NULLS calls on the
+   * same frame.
+   */
+  @Test void testFirstLastNthValueIgnoreNulls() {
+    final String sql = "select id,\n"
+        + "  first_value(v) ignore nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) fvi,\n"
+        + "  first_value(v) respect nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) fvr,\n"
+        + "  last_value(v) ignore nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) lvi,\n"
+        + "  last_value(v) respect nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) lvr,\n"
+        + "  nth_value(v, 2) ignore nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) nvi,\n"
+        + "  nth_value(v, 2) respect nulls over (order by id\n"
+        + "    rows between 1 preceding and 1 following) nvr\n"
+        + "from (values"
+        + "  (1,10),\n"
+        + "  (2,cast(null as int)),\n"
+        + "  (3,30),\n"
+        + "  (4,cast(null as int)),\n"
+        + "  (5,cast(null as int)),\n"
+        + "  (6,60)) as t(id,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "ID=1; FVI=10; FVR=10; LVI=10; LVR=null; NVI=null; NVR=null",
+            "ID=2; FVI=10; FVR=10; LVI=30; LVR=30; NVI=30; NVR=null",
+            "ID=3; FVI=30; FVR=null; LVI=30; LVR=null; NVI=null; NVR=30",
+            "ID=4; FVI=30; FVR=30; LVI=30; LVR=null; NVI=null; NVR=null",
+            "ID=5; FVI=60; FVR=null; LVI=60; LVR=60; NVI=null; NVR=null",
+            "ID=6; FVI=60; FVR=null; LVI=60; LVR=60; NVI=null; NVR=60");
+  }
+
+  /**
+   * Tests FIRST_VALUE, LAST_VALUE and NTH_VALUE functions with IGNORE NULLS
+   * when a partition contains only nulls or fewer non-null values than
+   * requested.
+   */
+  @Test void testFirstLastNthValueIgnoreNullsNotEnoughValues() {
+    final String sql = "select id,\n"
+        + "  first_value(v) ignore nulls over (partition by g order by id) fv,\n"
+        + "  last_value(v) ignore nulls over (partition by g order by id\n"
+        + "    rows between unbounded preceding and unbounded following) lv,\n"
+        + "  nth_value(v, 2) ignore nulls over (partition by g order by id) nv\n"
+        + "from (values"
+        + "  (1,1,10),\n"
+        + "  (2,1,cast(null as int)),\n"
+        + "  (3,2,cast(null as int)),\n"
+        + "  (4,2,cast(null as int))) as t(id,g,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "ID=1; FV=10; LV=10; NV=null",
+            "ID=2; FV=10; LV=10; NV=null",
+            "ID=3; FV=null; LV=null; NV=null",
+            "ID=4; FV=null; LV=null; NV=null");
   }
 
   /**

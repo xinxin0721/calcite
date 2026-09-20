@@ -2410,11 +2410,80 @@ public class RexImpTable {
         AggResultContext result) {
       WinAggResultContext winResult = (WinAggResultContext) result;
 
+      if (((WinAggContext) info).ignoreNulls()
+          && Primitive.of(info.parameterTypes().get(0)) == null) {
+        return implementResultIgnoreNulls(info, winResult);
+      }
+
       return Expressions.condition(winResult.hasRows(),
           winResult.rowTranslator(
               winResult.computeIndex(Expressions.constant(0), seekType))
               .translate(winResult.rexArguments().get(0), info.returnType()),
           getDefaultValue(info.returnType()));
+    }
+
+    /** Generates a scan over the window frame that returns the first
+     * (for {@code FIRST_VALUE}) or the last (for {@code LAST_VALUE})
+     * non-null value, or the default value when all the values in the
+     * frame are null. */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult) {
+      final boolean first = seekType == SeekType.START;
+      final Type valueType = info.parameterTypes().get(0);
+      final BlockBuilder block = winResult.currentBlock();
+      final ParameterExpression res =
+          Expressions.parameter(0, info.returnType(),
+              block.newName(first ? "firstValue" : "lastValue"));
+      block.add(
+          Expressions.declare(0, res, getDefaultValue(info.returnType())));
+
+      final BlockBuilder thenBlock = winResult.nestBlock();
+      final ParameterExpression idx =
+          Expressions.parameter(0, int.class, thenBlock.newName("idx"));
+      final ParameterExpression found =
+          Expressions.parameter(0, boolean.class, thenBlock.newName("found"));
+      thenBlock.add(
+          Expressions.declare(0, idx,
+              first ? winResult.startIndex() : winResult.endIndex()));
+      thenBlock.add(
+          Expressions.declare(0, found, Expressions.constant(false)));
+
+      final BlockBuilder loopBody = winResult.nestBlock();
+      final Expression value =
+          loopBody.append("value",
+              winResult.rowTranslator(idx)
+                  .translate(winResult.rexArguments().get(0), valueType));
+      final BlockBuilder foundBlock = winResult.nestBlock();
+      foundBlock.add(
+          Expressions.statement(
+              Expressions.assign(res, EnumUtils.convert(value, res.type))));
+      foundBlock.add(
+          Expressions.statement(
+              Expressions.assign(found, Expressions.constant(true))));
+      winResult.exitBlock();
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(value,
+                  Expressions.constant(null, valueType)),
+              foundBlock.toBlock()));
+      loopBody.add(
+          Expressions.statement(
+              Expressions.assign(idx,
+                  Expressions.add(idx,
+                      Expressions.constant(first ? 1 : -1)))));
+      winResult.exitBlock();
+
+      final Expression inFrame = first
+          ? Expressions.lessThanOrEqual(idx, winResult.endIndex())
+          : Expressions.greaterThanOrEqual(idx, winResult.startIndex());
+      thenBlock.add(
+          Expressions.while_(
+              Expressions.andAlso(Expressions.not(found), inFrame),
+              loopBody.toBlock()));
+      winResult.exitBlock();
+
+      block.add(Expressions.ifThen(winResult.hasRows(), thenBlock.toBlock()));
+      return res;
     }
   }
 
@@ -2457,6 +2526,11 @@ public class RexImpTable {
 
       List<RexNode> rexArgs = winResult.rexArguments();
 
+      if (((WinAggContext) info).ignoreNulls()
+          && Primitive.of(info.parameterTypes().get(0)) == null) {
+        return implementResultIgnoreNulls(info, winResult, rexArgs);
+      }
+
       ParameterExpression res =
           Expressions.parameter(0, info.returnType(),
               result.currentBlock().newName("nth"));
@@ -2486,6 +2560,83 @@ public class RexImpTable {
       result.currentBlock().add(
           Expressions.ifThenElse(rowInRange, thenBranch,
               Expressions.statement(Expressions.assign(res, defaultValue))));
+      return res;
+    }
+
+    /** Generates a scan over the window frame that returns the n-th
+     * non-null value, or the default value when the frame contains fewer
+     * than n non-null values. */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult, List<RexNode> rexArgs) {
+      final Type valueType = info.parameterTypes().get(0);
+      final BlockBuilder block = winResult.currentBlock();
+      final ParameterExpression res =
+          Expressions.parameter(0, info.returnType(), block.newName("nth"));
+
+      final RexToLixTranslator startRowTranslator =
+          winResult.rowTranslator(
+              winResult.computeIndex(Expressions.constant(0), SeekType.START));
+      final Expression n =
+          block.append("n",
+              startRowTranslator.translate(rexArgs.get(1), int.class));
+
+      block.add(
+          Expressions.declare(0, res, getDefaultValue(info.returnType())));
+
+      final BlockBuilder thenBlock = winResult.nestBlock();
+      final ParameterExpression idx =
+          Expressions.parameter(0, int.class, thenBlock.newName("idx"));
+      final ParameterExpression count =
+          Expressions.parameter(0, int.class, thenBlock.newName("count"));
+      final ParameterExpression found =
+          Expressions.parameter(0, boolean.class, thenBlock.newName("found"));
+      thenBlock.add(Expressions.declare(0, idx, winResult.startIndex()));
+      thenBlock.add(
+          Expressions.declare(0, count, Expressions.constant(0)));
+      thenBlock.add(
+          Expressions.declare(0, found, Expressions.constant(false)));
+
+      final BlockBuilder loopBody = winResult.nestBlock();
+      final Expression value =
+          loopBody.append("value",
+              winResult.rowTranslator(idx)
+                  .translate(rexArgs.get(0), valueType));
+      final BlockBuilder nonNullBlock = winResult.nestBlock();
+      nonNullBlock.add(
+          Expressions.statement(
+              Expressions.assign(count,
+                  Expressions.add(count, Expressions.constant(1)))));
+      final BlockBuilder foundBlock = winResult.nestBlock();
+      foundBlock.add(
+          Expressions.statement(
+              Expressions.assign(res, EnumUtils.convert(value, res.type))));
+      foundBlock.add(
+          Expressions.statement(
+              Expressions.assign(found, Expressions.constant(true))));
+      winResult.exitBlock();
+      nonNullBlock.add(
+          Expressions.ifThen(
+              Expressions.equal(count, n), foundBlock.toBlock()));
+      winResult.exitBlock();
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(value,
+                  Expressions.constant(null, valueType)),
+              nonNullBlock.toBlock()));
+      loopBody.add(
+          Expressions.statement(
+              Expressions.assign(idx,
+                  Expressions.add(idx, Expressions.constant(1)))));
+      winResult.exitBlock();
+
+      thenBlock.add(
+          Expressions.while_(
+              Expressions.andAlso(Expressions.not(found),
+                  Expressions.lessThanOrEqual(idx, winResult.endIndex())),
+              loopBody.toBlock()));
+      winResult.exitBlock();
+
+      block.add(Expressions.ifThen(winResult.hasRows(), thenBlock.toBlock()));
       return res;
     }
   }
@@ -2538,6 +2689,17 @@ public class RexImpTable {
       if (!isLead) {
         offset = Expressions.negate(offset);
       }
+
+      Expression defaultValue = rexArgs.size() == 3
+          ? currentRowTranslator.translate(rexArgs.get(2), res.type)
+          : getDefaultValue(res.type);
+
+      if (((WinAggContext) info).ignoreNulls()
+          && Primitive.of(info.parameterTypes().get(0)) == null) {
+        return implementResultIgnoreNulls(info, winResult, rexArgs, res,
+            currentRowTranslator, offset, defaultValue);
+      }
+
       Expression dstIndex = winResult.computeIndex(offset, SeekType.SET);
 
       Expression rowInRange = winResult.rowInPartition(dstIndex);
@@ -2549,14 +2711,100 @@ public class RexImpTable {
       result.exitBlock();
       BlockStatement thenBranch = thenBlock.toBlock();
 
-      Expression defaultValue = rexArgs.size() == 3
-          ? currentRowTranslator.translate(rexArgs.get(2), res.type)
-          : getDefaultValue(res.type);
-
       result.currentBlock().add(Expressions.declare(0, res, null));
       result.currentBlock().add(
           Expressions.ifThenElse(rowInRange, thenBranch,
               Expressions.statement(Expressions.assign(res, defaultValue))));
+      return res;
+    }
+
+    /** Generates a scan over the partition that skips rows for which the
+     * first argument of the function is null, and locates the row that is
+     * {@code offset} non-null values away from the current row. When there
+     * is no such row, the default value is used. */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult, List<RexNode> rexArgs,
+        ParameterExpression res, RexToLixTranslator currentRowTranslator,
+        Expression offset, Expression defaultValue) {
+      final Type valueType = info.parameterTypes().get(0);
+      final BlockBuilder block = winResult.currentBlock();
+      final Expression off = block.append("off", offset);
+      block.add(Expressions.declare(0, res, null));
+
+      // offset == 0 means the current row itself
+      final BlockBuilder thenBlock = winResult.nestBlock();
+      thenBlock.add(
+          Expressions.statement(
+              Expressions.assign(res,
+                  currentRowTranslator.translate(rexArgs.get(0), res.type))));
+      winResult.exitBlock();
+
+      final BlockBuilder elseBlock = winResult.nestBlock();
+      final ParameterExpression idx =
+          Expressions.parameter(0, int.class, elseBlock.newName("idx"));
+      final ParameterExpression remaining =
+          Expressions.parameter(0, int.class, elseBlock.newName("remaining"));
+      final ParameterExpression step =
+          Expressions.parameter(0, int.class, elseBlock.newName("step"));
+      final Expression forward =
+          Expressions.greaterThan(off, Expressions.constant(0));
+      elseBlock.add(
+          Expressions.declare(0, idx, winResult.index()));
+      elseBlock.add(
+          Expressions.declare(0, step,
+              Expressions.condition(forward,
+                  Expressions.constant(1), Expressions.constant(-1))));
+      elseBlock.add(
+          Expressions.declare(0, remaining,
+              Expressions.condition(forward, off, Expressions.negate(off))));
+      elseBlock.add(
+          Expressions.statement(Expressions.assign(res, defaultValue)));
+
+      final BlockBuilder loopBody = winResult.nestBlock();
+      loopBody.add(
+          Expressions.statement(
+              Expressions.assign(idx, Expressions.add(idx, step))));
+      final Expression value =
+          loopBody.append("value",
+              winResult.rowTranslator(idx)
+                  .translate(rexArgs.get(0), valueType));
+      final BlockBuilder nonNullBlock = winResult.nestBlock();
+      nonNullBlock.add(
+          Expressions.statement(
+              Expressions.assign(remaining,
+                  Expressions.subtract(remaining, Expressions.constant(1)))));
+      nonNullBlock.add(
+          Expressions.ifThen(
+              Expressions.equal(remaining, Expressions.constant(0)),
+              Expressions.statement(
+                  Expressions.assign(res,
+                      EnumUtils.convert(value, res.type)))));
+      winResult.exitBlock();
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(value,
+                  Expressions.constant(null, valueType)),
+              nonNullBlock.toBlock()));
+      winResult.exitBlock();
+
+      final Expression nextIdx = Expressions.add(idx, step);
+      elseBlock.add(
+          Expressions.while_(
+              Expressions.foldAnd(
+                  ImmutableList.of(
+                      Expressions.greaterThan(remaining,
+                          Expressions.constant(0)),
+                      Expressions.greaterThanOrEqual(nextIdx,
+                          Expressions.constant(0)),
+                      Expressions.lessThan(nextIdx,
+                          winResult.getPartitionRowCount()))),
+              loopBody.toBlock()));
+      winResult.exitBlock();
+
+      block.add(
+          Expressions.ifThenElse(
+              Expressions.equal(off, Expressions.constant(0)),
+              thenBlock.toBlock(), elseBlock.toBlock()));
       return res;
     }
   }

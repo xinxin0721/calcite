@@ -26,4 +26,10 @@ import org.apache.calcite.rex.RexWindowExclusion;
 public interface WinAggContext extends AggContext {
   /** The exclude clause of the group of the window function. */
   RexWindowExclusion getExclude();
+
+  /** Whether the window function should ignore nulls
+   * (that is, whether {@code IGNORE NULLS} was specified). */
+  default boolean ignoreNulls() {
+    return false;
+  }
 }

@@ -2156,8 +2156,7 @@ Note:
 
 * You may specify null treatment (`IGNORE NULLS`, `RESPECT NULLS`) for
   `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `LEAD` and `LAG` functions. The
-  syntax handled by the parser, but only `RESPECT NULLS` is implemented at
-  runtime.
+  syntax is handled by the parser, and both are implemented at runtime.
 
 Not implemented:
 
