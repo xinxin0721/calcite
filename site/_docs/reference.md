@@ -2155,9 +2155,12 @@ functions.
 Note:
 
 * You may specify null treatment (`IGNORE NULLS`, `RESPECT NULLS`) for
-  `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `LEAD` and `LAG` functions. The
-  syntax handled by the parser, but only `RESPECT NULLS` is implemented at
-  runtime.
+  `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `LEAD` and `LAG` functions;
+  both are implemented at runtime. With `IGNORE NULLS`, `LEAD` and `LAG`
+  skip rows whose value is null when locating the target row within the
+  partition, and `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` return the
+  first, last or *n*th non-null value within the window frame (or NULL if
+  there is no such value). `RESPECT NULLS` is the default.
 
 Not implemented:
 

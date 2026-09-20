@@ -4890,10 +4890,10 @@ public class JdbcTest {
    * Tests LAG function with IGNORE NULLS.
    */
   @Test void testLagIgnoreNulls() {
-    final String sql = "select\n"
+    final String sql = "select rn,\n"
         + "  lag(rn, expected, 42) ignore nulls over (w) l,\n"
-        + "  lead(rn, expected) over (w),\n"
-        + "  lead(rn, expected) over (order by expected)\n"
+        + "  lead(rn, expected) over (w) l2,\n"
+        + "  lead(rn, expected) over (order by expected) l3\n"
         + "from (values"
         + "  (1,0,1),\n"
         + "  (2,0,1),\n"
@@ -4907,7 +4907,159 @@ public class JdbcTest {
         + "  (8,1,4)) as t(rn,val,expected)\n"
         + "window w as (order by rn)";
     CalciteAssert.that().query(sql)
-        .throws_("IGNORE NULLS not supported");
+        .returnsUnordered(
+            "RN=1; L=42; L2=2; L3=2",
+            "RN=2; L=1; L2=2; L3=2",
+            "RN=2; L=2; L2=3; L3=3",
+            "RN=3; L=2; L2=5; L3=5",
+            "RN=4; L=2; L2=7; L3=null",
+            "RN=5; L=2; L2=8; L3=7",
+            "RN=6; L=3; L2=null; L3=8",
+            "RN=7; L=3; L2=null; L3=null",
+            "RN=8; L=4; L2=null; L3=null",
+            "RN=null; L=6; L2=null; L3=null");
+  }
+
+  /**
+   * Tests LEAD function with IGNORE NULLS, including a runtime-computed
+   * offset, an offset of zero and fallback to the default value when the
+   * partition does not contain enough non-null values.
+   */
+  @Test void testLeadIgnoreNulls() {
+    final String sql = "select rn,\n"
+        + "  lead(rn, expected, 42) ignore nulls over (order by rn) l\n"
+        + "from (values"
+        + "  (1,2),\n"
+        + "  (2,1),\n"
+        + "  (3,1),\n"
+        + "  (4,1),\n"
+        + "  (5,0),\n"
+        + "  (cast(null as int),1),\n"
+        + "  (cast(null as int),1)) as t(rn,expected)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "RN=1; L=3",
+            "RN=2; L=3",
+            "RN=3; L=4",
+            "RN=4; L=5",
+            "RN=5; L=5",
+            "RN=null; L=42",
+            "RN=null; L=42");
+  }
+
+  /**
+   * Tests LEAD and LAG with IGNORE NULLS when all values are null:
+   * the default is returned if present, otherwise null.
+   */
+  @Test void testLeadLagIgnoreNullsAllNull() {
+    final String sql = "select o,\n"
+        + "  lead(v) ignore nulls over (order by o) l,\n"
+        + "  lag(v, 1, 7) ignore nulls over (order by o) g\n"
+        + "from (values"
+        + "  (1,cast(null as int)),\n"
+        + "  (2,cast(null as int)),\n"
+        + "  (3,cast(null as int))) as t(o,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "O=1; L=null; G=7",
+            "O=2; L=null; G=7",
+            "O=3; L=null; G=7");
+  }
+
+  /**
+   * Tests FIRST_VALUE and LAST_VALUE with IGNORE NULLS over a sliding
+   * window frame, mixed with a RESPECT NULLS call in the same query.
+   */
+  @Test void testFirstLastValueIgnoreNulls() {
+    final String sql = "select o, v,\n"
+        + "  first_value(v) ignore nulls over (order by o rows 2 preceding) fi,\n"
+        + "  first_value(v) respect nulls over (order by o rows 2 preceding) fr,\n"
+        + "  last_value(v) ignore nulls over (order by o rows 2 preceding) li\n"
+        + "from (values"
+        + "  (1,1),\n"
+        + "  (2,cast(null as int)),\n"
+        + "  (3,3),\n"
+        + "  (4,cast(null as int)),\n"
+        + "  (5,cast(null as int))) as t(o,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "O=1; V=1; FI=1; FR=1; LI=1",
+            "O=2; V=null; FI=1; FR=1; LI=1",
+            "O=3; V=3; FI=1; FR=1; LI=3",
+            "O=4; V=null; FI=3; FR=null; LI=3",
+            "O=5; V=null; FI=3; FR=3; LI=3");
+  }
+
+  /**
+   * Tests FIRST_VALUE and LAST_VALUE with IGNORE NULLS when every row in
+   * the window frame is null.
+   */
+  @Test void testFirstLastValueIgnoreNullsAllNull() {
+    final String sql = "select o, v,\n"
+        + "  first_value(v) ignore nulls\n"
+        + "    over (order by o rows between 1 preceding and 1 preceding) fi,\n"
+        + "  last_value(v) ignore nulls\n"
+        + "    over (order by o rows between 1 preceding and 1 preceding) li\n"
+        + "from (values"
+        + "  (1,cast(null as int)),\n"
+        + "  (2,cast(null as int)),\n"
+        + "  (3,5)) as t(o,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "O=1; V=null; FI=null; LI=null",
+            "O=2; V=null; FI=null; LI=null",
+            "O=3; V=5; FI=null; LI=null");
+  }
+
+  /**
+   * Tests NTH_VALUE with IGNORE NULLS, including frames that contain fewer
+   * non-null values than requested.
+   */
+  @Test void testNthValueIgnoreNulls() {
+    final String sql = "select o, v,\n"
+        + "  nth_value(v, 2) ignore nulls\n"
+        + "    over (order by o rows between unbounded preceding and current row) n2,\n"
+        + "  nth_value(v, 3) ignore nulls\n"
+        + "    over (order by o rows between unbounded preceding and current row) n3\n"
+        + "from (values"
+        + "  (1,1),\n"
+        + "  (2,cast(null as int)),\n"
+        + "  (3,3),\n"
+        + "  (4,cast(null as int)),\n"
+        + "  (5,5)) as t(o,v)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "O=1; V=1; N2=null; N3=null",
+            "O=2; V=null; N2=null; N3=null",
+            "O=3; V=3; N2=3; N3=null",
+            "O=4; V=null; N2=3; N3=null",
+            "O=5; V=5; N2=3; N3=5");
+  }
+
+  /**
+   * Tests NTH_VALUE with IGNORE NULLS where N is read from a column,
+   * and RESPECT NULLS calls are not affected by IGNORE NULLS calls in
+   * the same query.
+   */
+  @Test void testNthValueIgnoreNullsDynamicN() {
+    final String sql = "select o, v,\n"
+        + "  nth_value(v, n) ignore nulls\n"
+        + "    over (order by o rows between 1 preceding and current row) ni,\n"
+        + "  nth_value(v, n) respect nulls\n"
+        + "    over (order by o rows between 1 preceding and current row) nr\n"
+        + "from (values"
+        + "  (1,1,1),\n"
+        + "  (2,cast(null as int),1),\n"
+        + "  (3,3,2),\n"
+        + "  (4,cast(null as int),1),\n"
+        + "  (5,5,2)) as t(o,v,n)";
+    CalciteAssert.that().query(sql)
+        .returnsUnordered(
+            "O=1; V=1; NI=1; NR=1",
+            "O=2; V=null; NI=1; NR=1",
+            "O=3; V=3; NI=3; NR=null",
+            "O=4; V=null; NI=null; NR=null",
+            "O=5; V=5; NI=5; NR=null");
   }
 
   /**

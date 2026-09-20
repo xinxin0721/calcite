@@ -35,6 +35,7 @@ import org.apache.calcite.linq4j.tree.NewExpression;
 import org.apache.calcite.linq4j.tree.OptimizeShuttle;
 import org.apache.calcite.linq4j.tree.ParameterExpression;
 import org.apache.calcite.linq4j.tree.Primitive;
+import org.apache.calcite.linq4j.tree.Types;
 import org.apache.calcite.linq4j.tree.UnsignedType;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -2410,11 +2411,110 @@ public class RexImpTable {
         AggResultContext result) {
       WinAggResultContext winResult = (WinAggResultContext) result;
 
+      final boolean ignoreNulls =
+          info instanceof WinAggContext && ((WinAggContext) info).ignoreNulls();
+      if (ignoreNulls) {
+        return implementResultIgnoreNulls(info, winResult);
+      }
+
       return Expressions.condition(winResult.hasRows(),
           winResult.rowTranslator(
               winResult.computeIndex(Expressions.constant(0), seekType))
               .translate(winResult.rexArguments().get(0), info.returnType()),
           getDefaultValue(info.returnType()));
+    }
+
+    /**
+     * Implements FIRST_VALUE / LAST_VALUE with IGNORE NULLS by scanning the
+     * frame (forward for FIRST_VALUE, backward for LAST_VALUE) and returning
+     * the first non-null value of the first argument, or null if all rows in
+     * the frame evaluate to null (or the frame is empty).
+     *
+     * <p>Generated code (for FIRST_VALUE; LAST_VALUE scans backward):
+     * <pre>{@code
+     *   BoxType res = null;
+     *   if (hasRows) {
+     *     for (int seekIdx = startIndex; seekIdx <= endIndex; seekIdx++) {
+     *       BoxType seekValue = rowTranslator(seekIdx).translate(arg, boxType);
+     *       if (seekValue != null) {
+     *         res = seekValue;
+     *         break;
+     *       }
+     *     }
+     *   }
+     *   return res;
+     * }</pre>
+     */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult) {
+      final Type returnType = info.returnType();
+      final RexNode arg = winResult.rexArguments().get(0);
+
+      // Use a boxed type internally so that a NULL comparison is always valid,
+      // even when the return type is a primitive. The surrounding window
+      // implementation converts the result back to the declared return type.
+      final Type boxType = Types.box(returnType);
+      final Expression nullValue = Expressions.constant(null, boxType);
+
+      final ParameterExpression res =
+          Expressions.parameter(0, boxType,
+              winResult.currentBlock().newName(
+                  seekType == SeekType.START ? "first_value" : "last_value"));
+      // res = null
+      winResult.currentBlock().add(Expressions.declare(0, res, nullValue));
+
+      final ParameterExpression idx =
+          Expressions.parameter(int.class,
+              winResult.currentBlock().newName("seekIdx"));
+
+      // startIndex() and endIndex() are the concrete row indices of the frame
+      // bounds for the current row, already resolved by EnumerableWindow. For
+      // unbounded windows they span the whole partition; for RANGE windows
+      // they span the peer group(s) included in the frame.
+      // Scan direction: FIRST_VALUE walks from start to end, LAST_VALUE walks
+      // from end back to start.
+      final boolean forward = seekType == SeekType.START;
+      final Expression from =
+          forward ? winResult.startIndex() : winResult.endIndex();
+      final Expression to =
+          forward ? winResult.endIndex() : winResult.startIndex();
+      final Expression condition =
+          forward
+              ? Expressions.lessThanOrEqual(idx, to)
+              : Expressions.greaterThanOrEqual(idx, to);
+      final Expression post =
+          forward
+              ? Expressions.postIncrementAssign(idx)
+              : Expressions.postDecrementAssign(idx);
+
+      // Build the loop body:
+      //   BoxType seekValue = rowTranslator(idx).translate(arg, boxType);
+      //   if (seekValue != null) {
+      //     res = seekValue;
+      //     break;
+      //   }
+      final BlockBuilder loopBody = winResult.nestBlock();
+      final Expression value =
+          winResult.rowTranslator(idx).translate(arg, boxType);
+      final ParameterExpression valueVar =
+          Expressions.parameter(0, boxType, loopBody.newName("seekValue"));
+      loopBody.add(Expressions.declare(0, valueVar, value));
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(valueVar, nullValue),
+              Expressions.block(
+                  Expressions.statement(Expressions.assign(res, valueVar)),
+                  Expressions.break_(null))));
+      winResult.exitBlock();
+      final BlockStatement loopBodyBlock = loopBody.toBlock();
+
+      // Wrap the scan in: if (hasRows) { for (...) { ... } }
+      winResult.currentBlock().add(
+          Expressions.ifThen(winResult.hasRows(),
+              Expressions.for_(
+                  Expressions.declare(0, idx, from),
+                  condition, post, loopBodyBlock)));
+      return res;
     }
   }
 
@@ -2455,6 +2555,12 @@ public class RexImpTable {
         AggResultContext result) {
       WinAggResultContext winResult = (WinAggResultContext) result;
 
+      final boolean ignoreNulls =
+          info instanceof WinAggContext && ((WinAggContext) info).ignoreNulls();
+      if (ignoreNulls) {
+        return implementResultIgnoreNulls(info, winResult);
+      }
+
       List<RexNode> rexArgs = winResult.rexArguments();
 
       ParameterExpression res =
@@ -2488,6 +2594,101 @@ public class RexImpTable {
               Expressions.statement(Expressions.assign(res, defaultValue))));
       return res;
     }
+
+    /**
+     * Implements NTH_VALUE with IGNORE NULLS by scanning the frame from its
+     * first row and returning the value of the first argument at the row that
+     * holds the Nth non-null value, or null if the frame contains fewer than
+     * N non-null values (or the frame is empty).
+     *
+     * <p>Generated code:
+     * <pre>{@code
+     *   BoxType res = null;
+     *   if (hasRows) {
+     *     int n = <nth argument, evaluated at the first row of the frame>;
+     *     int seen = 0;
+     *     for (int seekIdx = startIndex; seekIdx <= endIndex; seekIdx++) {
+     *       BoxType seekValue = rowTranslator(seekIdx).translate(arg, boxType);
+     *       if (seekValue != null) {
+     *         seen++;
+     *         if (seen == n) {
+     *           res = seekValue;
+     *           break;
+     *         }
+     *       }
+     *     }
+     *   }
+     *   return res;
+     * }</pre>
+     */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult) {
+      final Type returnType = info.returnType();
+      final List<RexNode> rexArgs = winResult.rexArguments();
+
+      // Use a boxed type internally so that a NULL comparison is always valid,
+      // even when the return type is a primitive. The surrounding window
+      // implementation converts the result back to the declared return type.
+      final Type boxType = Types.box(returnType);
+      final Expression nullValue = Expressions.constant(null, boxType);
+
+      final BlockBuilder outer = winResult.currentBlock();
+      final ParameterExpression res =
+          Expressions.parameter(0, boxType, outer.newName("nth_value"));
+      // res = null
+      outer.add(Expressions.declare(0, res, nullValue));
+
+      final BlockBuilder body = winResult.nestBlock();
+      // As in the RESPECT NULLS path, the N argument is evaluated at the
+      // first row of the frame.
+      final RexToLixTranslator startRowTranslator =
+          winResult.rowTranslator(
+              winResult.computeIndex(Expressions.constant(0), SeekType.START));
+      final ParameterExpression n =
+          Expressions.parameter(0, int.class, body.newName("n"));
+      body.add(
+          Expressions.declare(0, n,
+              startRowTranslator.translate(rexArgs.get(1), int.class)));
+      final ParameterExpression seen =
+          Expressions.parameter(0, int.class, body.newName("seen"));
+      body.add(Expressions.declare(0, seen, Expressions.constant(0)));
+
+      final ParameterExpression idx =
+          Expressions.parameter(int.class, body.newName("seekIdx"));
+
+      final BlockBuilder loopBody = winResult.nestBlock();
+      final Expression value =
+          winResult.rowTranslator(idx).translate(rexArgs.get(0), boxType);
+      final ParameterExpression valueVar =
+          Expressions.parameter(0, boxType, loopBody.newName("seekValue"));
+      loopBody.add(Expressions.declare(0, valueVar, value));
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(valueVar, nullValue),
+              Expressions.block(
+                  Expressions.statement(
+                      Expressions.assign(seen,
+                          Expressions.add(seen, Expressions.constant(1)))),
+                  Expressions.ifThen(
+                      Expressions.equal(seen, n),
+                      Expressions.block(
+                          Expressions.statement(Expressions.assign(res, valueVar)),
+                          Expressions.break_(null))))));
+      winResult.exitBlock();
+      final BlockStatement loopBodyBlock = loopBody.toBlock();
+
+      body.add(
+          Expressions.for_(
+              Expressions.declare(0, idx, winResult.startIndex()),
+              Expressions.lessThanOrEqual(idx, winResult.endIndex()),
+              Expressions.postIncrementAssign(idx),
+              loopBodyBlock));
+      winResult.exitBlock();
+
+      // Scan the frame only when it is not empty
+      outer.add(Expressions.ifThen(winResult.hasRows(), body.toBlock()));
+      return res;
+    }
   }
 
   /** Implementor for the {@code LEAD} and {@code LAG} windowed
@@ -2518,6 +2719,12 @@ public class RexImpTable {
     @Override public Expression implementResult(AggContext info,
         AggResultContext result) {
       WinAggResultContext winResult = (WinAggResultContext) result;
+
+      final boolean ignoreNulls =
+          info instanceof WinAggContext && ((WinAggContext) info).ignoreNulls();
+      if (ignoreNulls) {
+        return implementResultIgnoreNulls(info, winResult);
+      }
 
       List<RexNode> rexArgs = winResult.rexArguments();
 
@@ -2557,6 +2764,155 @@ public class RexImpTable {
       result.currentBlock().add(
           Expressions.ifThenElse(rowInRange, thenBranch,
               Expressions.statement(Expressions.assign(res, defaultValue))));
+      return res;
+    }
+
+    /**
+     * Implements LEAD / LAG with IGNORE NULLS by walking the partition from
+     * the current row in the relevant direction (forward for LEAD, backward
+     * for LAG), skipping rows whose first argument evaluates to null, and
+     * returning the value at the {@code offset}-th non-null row. If the
+     * partition does not contain enough non-null values, the default (or
+     * null) is returned. Both {@code offset} and {@code default} are
+     * evaluated with respect to the current row, and {@code offset} may be
+     * an expression that is only known at runtime.
+     *
+     * <p>Generated code (for LEAD; LAG negates the offset):
+     * <pre>{@code
+     *   int off = <offset argument, evaluated at the current row>;
+     *   BoxType res = <default argument, evaluated at the current row, or null>;
+     *   if (off == 0) {
+     *     res = <value at the current row>;
+     *   } else {
+     *     int remaining = off > 0 ? off : -off;
+     *     int dir = off > 0 ? 1 : -1;
+     *     int seekIdx = i;
+     *     while (remaining > 0) {
+     *       seekIdx += dir;
+     *       if (seekIdx < 0 || seekIdx >= partitionRowCount) {
+     *         break;
+     *       }
+     *       BoxType seekValue = rowTranslator(seekIdx).translate(arg, boxType);
+     *       if (seekValue != null) {
+     *         remaining--;
+     *         if (remaining == 0) {
+     *           res = seekValue;
+     *         }
+     *       }
+     *     }
+     *   }
+     *   return res;
+     * }</pre>
+     */
+    private Expression implementResultIgnoreNulls(AggContext info,
+        WinAggResultContext winResult) {
+      final Type returnType = info.returnType();
+      final List<RexNode> rexArgs = winResult.rexArguments();
+
+      // Use a boxed type internally so that a NULL comparison is always valid,
+      // even when the return type is a primitive. The surrounding window
+      // implementation converts the result back to the declared return type.
+      final Type boxType = Types.box(returnType);
+      final Expression nullValue = Expressions.constant(null, boxType);
+
+      final BlockBuilder outer = winResult.currentBlock();
+
+      final RexToLixTranslator currentRowTranslator =
+          winResult.rowTranslator(
+              winResult.computeIndex(Expressions.constant(0), SeekType.SET));
+
+      Expression offset;
+      if (rexArgs.size() >= 2) {
+        // lead(x, offset) or lead(x, offset, default)
+        offset = currentRowTranslator.translate(rexArgs.get(1), int.class);
+      } else {
+        offset = Expressions.constant(1);
+      }
+      if (!isLead) {
+        offset = Expressions.negate(offset);
+      }
+      final ParameterExpression offVar =
+          Expressions.parameter(0, int.class, outer.newName("offset"));
+      outer.add(Expressions.declare(0, offVar, offset));
+
+      final ParameterExpression res =
+          Expressions.parameter(0, boxType,
+              outer.newName(isLead ? "lead" : "lag"));
+      final Expression defaultValue = rexArgs.size() == 3
+          ? currentRowTranslator.translate(rexArgs.get(2), boxType)
+          : nullValue;
+      outer.add(Expressions.declare(0, res, defaultValue));
+
+      // An offset of zero always yields the value of the current row,
+      // even if that value is null.
+      final BlockBuilder zeroBlock = winResult.nestBlock();
+      final Expression currentValue =
+          winResult.rowTranslator(winResult.index())
+              .translate(rexArgs.get(0), boxType);
+      zeroBlock.add(Expressions.statement(Expressions.assign(res, currentValue)));
+      winResult.exitBlock();
+      final BlockStatement zeroBranch = zeroBlock.toBlock();
+
+      final BlockBuilder scanBlock = winResult.nestBlock();
+      final Expression offsetIsPositive =
+          Expressions.greaterThan(offVar, Expressions.constant(0));
+      final ParameterExpression remaining =
+          Expressions.parameter(0, int.class, scanBlock.newName("remaining"));
+      scanBlock.add(
+          Expressions.declare(0, remaining,
+              Expressions.condition(offsetIsPositive, offVar,
+                  Expressions.negate(offVar))));
+      final ParameterExpression dir =
+          Expressions.parameter(0, int.class, scanBlock.newName("dir"));
+      scanBlock.add(
+          Expressions.declare(0, dir,
+              Expressions.condition(offsetIsPositive,
+                  Expressions.constant(1), Expressions.constant(-1))));
+      final ParameterExpression seekIdx =
+          Expressions.parameter(0, int.class, scanBlock.newName("seekIdx"));
+      scanBlock.add(Expressions.declare(0, seekIdx, winResult.index()));
+
+      final BlockBuilder loopBody = winResult.nestBlock();
+      loopBody.add(
+          Expressions.statement(
+              Expressions.assign(seekIdx, Expressions.add(seekIdx, dir))));
+      // Stop when the scan leaves the partition
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.orElse(
+                  Expressions.lessThan(seekIdx, Expressions.constant(0)),
+                  Expressions.greaterThanOrEqual(seekIdx,
+                      winResult.getPartitionRowCount())),
+              Expressions.break_(null)));
+      final Expression value =
+          winResult.rowTranslator(seekIdx).translate(rexArgs.get(0), boxType);
+      final ParameterExpression valueVar =
+          Expressions.parameter(0, boxType, loopBody.newName("seekValue"));
+      loopBody.add(Expressions.declare(0, valueVar, value));
+      loopBody.add(
+          Expressions.ifThen(
+              Expressions.notEqual(valueVar, nullValue),
+              Expressions.block(
+                  Expressions.statement(
+                      Expressions.assign(remaining,
+                          Expressions.subtract(remaining, Expressions.constant(1)))),
+                  Expressions.ifThen(
+                      Expressions.equal(remaining, Expressions.constant(0)),
+                      Expressions.statement(Expressions.assign(res, valueVar))))));
+      winResult.exitBlock();
+      final BlockStatement loopBodyBlock = loopBody.toBlock();
+
+      scanBlock.add(
+          Expressions.while_(
+              Expressions.greaterThan(remaining, Expressions.constant(0)),
+              loopBodyBlock));
+      winResult.exitBlock();
+      final BlockStatement scanBranch = scanBlock.toBlock();
+
+      outer.add(
+          Expressions.ifThenElse(
+              Expressions.equal(offVar, Expressions.constant(0)),
+              zeroBranch, scanBranch));
       return res;
     }
   }
