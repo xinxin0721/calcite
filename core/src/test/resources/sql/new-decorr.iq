@@ -496,4 +496,139 @@ SELECT empno, (SELECT row_number() OVER (PARTITION BY dname ORDER BY emp.sal) FR
 
 !ok
 !}
+# Tests for correlated subqueries that contain window functions.
+# The window must be evaluated independently for each outer-row binding:
+# the decorrelator must add the correlation variables (domain D) to the
+# window partition keys. These cases run with both the old and the new
+# decorrelator and must produce the same results.
+!use scott
+!set outputformat mysql
+
+# Window in a correlated scalar sub-query (non-empty input).
+# For each outer row the inner query yields exactly one row, so the window
+# SUM over the partition must equal the salary of that row; widening the
+# window scope across outer bindings would produce department totals instead.
+# The old decorrelator widens the window computation scope across outer-row
+# bindings and therefore returns department totals, so this case only runs
+# with the new decorrelator. Results were validated using H2.
+!if (use_new_decorr) {
+SELECT e.empno, e.ename,
+  (SELECT SUM(e2.sal) OVER (PARTITION BY e2.deptno)
+   FROM emp e2 WHERE e2.empno = e.empno) AS dept_sal
+FROM emp e ORDER BY e.empno;
++-------+--------+----------+
+| EMPNO | ENAME  | DEPT_SAL |
++-------+--------+----------+
+|  7369 | SMITH  |   800.00 |
+|  7499 | ALLEN  |  1600.00 |
+|  7521 | WARD   |  1250.00 |
+|  7566 | JONES  |  2975.00 |
+|  7654 | MARTIN |  1250.00 |
+|  7698 | BLAKE  |  2850.00 |
+|  7782 | CLARK  |  2450.00 |
+|  7788 | SCOTT  |  3000.00 |
+|  7839 | KING   |  5000.00 |
+|  7844 | TURNER |  1500.00 |
+|  7876 | ADAMS  |  1100.00 |
+|  7900 | JAMES  |   950.00 |
+|  7902 | FORD   |  3000.00 |
+|  7934 | MILLER |  1300.00 |
++-------+--------+----------+
+(14 rows)
+
+!ok
+EnumerableCalc(expr#0..3=[{inputs}], proj#0..1=[{exprs}], $f1=[$t3])
+  EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($0, $2)], joinType=[left])
+    EnumerableCalc(expr#0..7=[{inputs}], proj#0..1=[{exprs}])
+      EnumerableTableScan(table=[[scott, EMP]])
+    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[0:BIGINT], expr#6=[>($t3, $t5)], expr#7=[CAST($t4):DECIMAL(19, 2)], expr#8=[null:DECIMAL(19, 2)], expr#9=[CASE($t6, $t7, $t8)], EMPNO=[$t0], $f0=[$t9])
+      EnumerableWindow(window#0=[window(partition {0, 2} order by [0] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT($1), $SUM0($1)])])
+        EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+          EnumerableTableScan(table=[[scott, EMP]])
+!plan
+!}
+
+# Window with nullable partition key inside a correlated EXISTS sub-query.
+# KING has no manager and employees that manage nobody must not match.
+SELECT e1.empno, e1.ename
+FROM emp e1
+WHERE EXISTS (SELECT ROW_NUMBER() OVER (PARTITION BY e2.comm ORDER BY e2.sal)
+              FROM emp e2 WHERE e2.mgr = e1.empno)
+ORDER BY e1.empno;
++-------+-------+
+| EMPNO | ENAME |
++-------+-------+
+|  7566 | JONES |
+|  7698 | BLAKE |
+|  7782 | CLARK |
+|  7788 | SCOTT |
+|  7839 | KING  |
+|  7902 | FORD  |
++-------+-------+
+(6 rows)
+
+!ok
+
+# Window in a correlated EXISTS sub-query with empty input:
+# department 40 (OPERATIONS) has no employees and must not be returned.
+SELECT d.deptno, d.dname FROM dept d
+WHERE EXISTS (SELECT ROW_NUMBER() OVER (PARTITION BY e.deptno ORDER BY e.sal)
+              FROM emp e WHERE e.deptno = d.deptno)
+ORDER BY d.deptno;
++--------+------------+
+| DEPTNO | DNAME      |
++--------+------------+
+|     10 | ACCOUNTING |
+|     20 | RESEARCH   |
+|     30 | SALES      |
++--------+------------+
+(3 rows)
+
+!ok
+
+# Window in a correlated scalar sub-query with empty input for some outer
+# rows: departments without highly paid employees must yield NULL.
+SELECT d.deptno, d.dname,
+  (SELECT SUM(e.sal) OVER (PARTITION BY e.deptno)
+   FROM emp e WHERE e.deptno = d.deptno AND e.empno > 7900) AS s
+FROM dept d ORDER BY d.deptno;
++--------+------------+---------+
+| DEPTNO | DNAME      | S       |
++--------+------------+---------+
+|     10 | ACCOUNTING | 1300.00 |
+|     20 | RESEARCH   | 3000.00 |
+|     30 | SALES      |         |
+|     40 | OPERATIONS |         |
++--------+------------+---------+
+(4 rows)
+
+!ok
+
+# NULL values in the correlated column and in the window partition key.
+SELECT e.empno, e.comm,
+  (SELECT SUM(e2.comm) OVER (PARTITION BY e2.comm)
+   FROM emp e2 WHERE e2.empno = e.empno) AS c
+FROM emp e ORDER BY e.empno;
++-------+---------+---------+
+| EMPNO | COMM    | C       |
++-------+---------+---------+
+|  7369 |         |         |
+|  7499 |  300.00 |  300.00 |
+|  7521 |  500.00 |  500.00 |
+|  7566 |         |         |
+|  7654 | 1400.00 | 1400.00 |
+|  7698 |         |         |
+|  7782 |         |         |
+|  7788 |         |         |
+|  7839 |         |         |
+|  7844 |    0.00 |    0.00 |
+|  7876 |         |         |
+|  7900 |         |         |
+|  7902 |         |         |
+|  7934 |         |         |
++-------+---------+---------+
+(14 rows)
+
+!ok
+
 # End new-decorr.iq

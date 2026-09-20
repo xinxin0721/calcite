@@ -12225,6 +12225,65 @@ class RelOptRulesTest extends RelOptTestBase {
         .check();
   }
 
+  /** Tests that the top-down general decorrelator handles a correlated
+   * subquery that contains a window relational expression: the correlation
+   * variables (the domain D) must be added to the window partition keys. */
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithWindow() {
+    final String sql = "select empno, "
+        + "(select row_number() over (partition by deptno order by sal) "
+        + "from emp_b where emp.ename = emp_b.ename) from emp";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Tests that the top-down general decorrelator preserves the window frame
+   * (and its constants) and the existing PARTITION BY when decorrelating a
+   * window relational expression. */
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithWindowFrame() {
+    final String sql = "select empno from emp where sal < some("
+        + "select sum(sal) over (partition by job order by sal "
+        + "rows between 1 preceding and 1 following) "
+        + "from emp_b where emp.deptno = emp_b.deptno)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Tests that the top-down general decorrelator maps fields correctly when
+   * the window contains multiple window groups and the project above the
+   * window reorders the fields. */
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithMultiWindows() {
+    final String sql = "select empno, "
+        + "(select row_number() over (order by sal) "
+        + "+ sum(sal) over (partition by deptno) "
+        + "from emp_b where emp.ename = emp_b.ename) from emp";
+
+    sql(sql)
+        .withRule(
+            CoreRules.PROJECT_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
   /** Test case of
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7396">[CALCITE-7396]
    * PruneEmptyRules does not support LEFT_MARK JOIN</a>. */

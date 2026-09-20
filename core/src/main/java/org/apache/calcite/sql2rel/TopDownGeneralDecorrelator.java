@@ -35,7 +35,9 @@ import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.SetOp;
 import org.apache.calcite.rel.core.Sort;
+import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.rules.CoreRules;
+import org.apache.calcite.rel.logical.LogicalWindow;
 import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
@@ -59,6 +61,7 @@ import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.ReflectUtil;
 import org.apache.calcite.util.ReflectiveVisitor;
 import org.apache.calcite.util.mapping.Mappings;
+import org.apache.calcite.util.mapping.MappingType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -613,6 +616,105 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
         = new UnnestedQuery(aggregate, newAggregate, corDefOutputs, oldToNewOutputs);
     mapRelToUnnestedQuery.put(aggregate, unnestedQuery);
     return newAggregate;
+  }
+
+  public RelNode unnestInternal(Window window, boolean allowEmptyOutputFromRewrite) {
+    RelNode newInput = unnest(window.getInput(), allowEmptyOutputFromRewrite);
+    UnnestedQuery inputInfo = requireNonNull(mapRelToUnnestedQuery.get(window.getInput()));
+
+    final int oldInputFieldCount = window.getInput().getRowType().getFieldCount();
+    final int newInputFieldCount = newInput.getRowType().getFieldCount();
+    final int constantCount = window.constants.size();
+
+    // build a mapping from old field indexes to new ones. The constants of the window
+    // are additional inputs that follow the input fields, so references to them must
+    // be shifted by the number of fields added to the input.
+    Mappings.TargetMapping mapping =
+        Mappings.create(
+            MappingType.PARTIAL_FUNCTION,
+            oldInputFieldCount + constantCount,
+            newInputFieldCount + constantCount);
+    for (int i = 0; i < oldInputFieldCount; i++) {
+      mapping.set(i, requireNonNull(inputInfo.oldToNewOutputs.get(i)));
+    }
+    for (int i = 0; i < constantCount; i++) {
+      mapping.set(oldInputFieldCount + i, newInputFieldCount + i);
+    }
+
+    // the domain D has to be added to the partition keys so that the window is still
+    // evaluated independently for each outer-row binding, similar to Aggregate
+    ImmutableBitSet.Builder corKeyBuilder = ImmutableBitSet.builder();
+    for (CorDef corDef : corDefs) {
+      corKeyBuilder.set(requireNonNull(inputInfo.corDefOutputs.get(corDef)));
+    }
+    ImmutableBitSet corKeyBitSet = corKeyBuilder.build();
+
+    RexShuttle shiftInputRefs =
+        new RexShuttle() {
+          @Override public RexNode visitInputRef(RexInputRef inputRef) {
+            int newIndex = mapping.getTarget(inputRef.getIndex());
+            RelDataType newType = newIndex < newInputFieldCount
+                ? newInput.getRowType().getFieldList().get(newIndex).getType()
+                : window.constants.get(newIndex - newInputFieldCount).getType();
+            return new RexInputRef(newIndex, newType);
+          }
+        };
+
+    List<Window.Group> newGroups = new ArrayList<>();
+    for (Window.Group group : window.groups) {
+      ImmutableBitSet newKeys = group.keys.permute(mapping).union(corKeyBitSet);
+      RelCollation newOrderKeys = group.orderKeys.apply(mapping);
+      List<Window.RexWinAggCall> newAggCalls = new ArrayList<>();
+      for (Window.RexWinAggCall aggCall : group.aggCalls) {
+        newAggCalls.add(
+            new Window.RexWinAggCall(
+                aggCall.getParserPosition(),
+                (SqlAggFunction) aggCall.getOperator(),
+                aggCall.getType(),
+                shiftInputRefs.apply(aggCall.getOperands()),
+                aggCall.ordinal,
+                aggCall.distinct,
+                aggCall.ignoreNulls));
+      }
+      newGroups.add(
+          new Window.Group(
+              newKeys,
+              group.isRows,
+              group.lowerBound.accept(shiftInputRefs),
+              group.upperBound.accept(shiftInputRefs),
+              group.exclude,
+              newOrderKeys,
+              newAggCalls));
+    }
+
+    // the output row type consists of the new input fields (including the domain D)
+    // followed by the window aggregate calls, whose types are unchanged
+    RelDataType newRowType =
+        builder.getTypeFactory()
+            .builder()
+            .addAll(newInput.getRowType().getFieldList())
+            .addAll(
+                window.getRowType().getFieldList()
+                    .subList(oldInputFieldCount, window.getRowType().getFieldCount()))
+            .build();
+    RelNode newWindow =
+        LogicalWindow.create(
+            window.getTraitSet(), window.getHints(), newInput, window.constants,
+            newRowType, newGroups);
+
+    // create UnnestedQuery: the original fields and the domain D pass through the
+    // window unchanged, the aggregate calls are appended after the input fields
+    Map<Integer, Integer> oldToNewOutputs = new HashMap<>();
+    IntStream.range(0, oldInputFieldCount)
+        .forEach(i -> oldToNewOutputs.put(i, requireNonNull(inputInfo.oldToNewOutputs.get(i))));
+    int aggCallCount = window.getRowType().getFieldCount() - oldInputFieldCount;
+    IntStream.range(0, aggCallCount)
+        .forEach(i -> oldToNewOutputs.put(oldInputFieldCount + i, newInputFieldCount + i));
+    TreeMap<CorDef, Integer> corDefOutputs = new TreeMap<>(inputInfo.corDefOutputs);
+    UnnestedQuery unnestedQuery =
+        new UnnestedQuery(window, newWindow, corDefOutputs, oldToNewOutputs);
+    mapRelToUnnestedQuery.put(window, unnestedQuery);
+    return newWindow;
   }
 
   public RelNode unnestInternal(Sort sort, boolean allowEmptyOutputFromRewrite) {
