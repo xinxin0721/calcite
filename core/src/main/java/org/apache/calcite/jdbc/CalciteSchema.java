@@ -528,12 +528,18 @@ public abstract class CalciteSchema {
 
   @Experimental
   public boolean removeFunction(String name) {
-    final FunctionEntry remove = nullaryFunctionMap.remove(name);
-    if (remove == null) {
-      return false;
+    boolean existed = false;
+    // Remove all overloads with this exact name, including functions
+    // that have parameters (which are not in nullaryFunctionMap).
+    for (Map.Entry<String, FunctionEntry> entry
+        : new ArrayList<>(functionMap.range(name, true))) {
+      functionMap.remove(entry.getKey(), entry.getValue());
+      existed = true;
     }
-    functionMap.remove(name, remove);
-    return true;
+    if (nullaryFunctionMap.remove(name) != null) {
+      existed = true;
+    }
+    return existed;
   }
 
   @Experimental

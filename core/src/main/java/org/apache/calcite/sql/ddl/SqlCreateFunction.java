@@ -72,6 +72,23 @@ public class SqlCreateFunction extends SqlCreate {
     checkArgument(usingList.size() % 2 == 0);
   }
 
+  /** Returns the name of the function to be created. */
+  public SqlIdentifier getName() {
+    return name;
+  }
+
+  /** Returns the literal that contains the name of the class that
+   * implements the function. */
+  public SqlNode getClassName() {
+    return className;
+  }
+
+  /** Returns the list of resources in the USING clause; each pair of
+   * elements is a file type (JAR, FILE or ARCHIVE) and a URI. */
+  public SqlNodeList getUsingList() {
+    return usingList;
+  }
+
   @Override public void unparse(SqlWriter writer, int leftPrec,
       int rightPrec) {
     writer.keyword(getReplace() ? "CREATE OR REPLACE" : "CREATE");

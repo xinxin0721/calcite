@@ -945,6 +945,27 @@ public interface CalciteResource {
   @BaseMessage("Function ''{0}'' not found")
   ExInst<SqlValidatorException> functionNotFound(String name);
 
+  @BaseMessage("Function ''{0}'' already exists")
+  ExInst<SqlValidatorException> functionExists(String name);
+
+  @BaseMessage("Class ''{0}'' not found")
+  ExInst<SqlValidatorException> classNotFound(String className);
+
+  @BaseMessage("Cannot load class ''{0}'': {1}")
+  ExInst<SqlValidatorException> cannotLoadClass(String className, String cause);
+
+  @BaseMessage("Class ''{0}'' has no usable method: a function class must contain a single ''eval'' method (for a scalar, table or table-macro function) or ''init'' and ''add'' methods (for an aggregate function)")
+  ExInst<SqlValidatorException> noUsableFunctionMethod(String className);
+
+  @BaseMessage("Class ''{0}'' contains more than one ''{1}'' method; CREATE FUNCTION requires exactly one")
+  ExInst<SqlValidatorException> ambiguousFunctionMethod(String className, String methodName);
+
+  @BaseMessage("Cannot create function from class ''{0}'': {1}")
+  ExInst<SqlValidatorException> invalidFunctionClass(String className, String cause);
+
+  @BaseMessage("USING {0} is not supported")
+  ExInst<SqlValidatorException> usingResourceNotSupported(String fileType);
+
   @BaseMessage("Dialect does not support feature: ''{0}''")
   ExInst<SqlValidatorException> dialectDoesNotSupportFeature(String featureName);
 

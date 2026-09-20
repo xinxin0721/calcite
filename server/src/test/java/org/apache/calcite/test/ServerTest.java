@@ -48,6 +48,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Struct;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.apache.calcite.test.Matchers.isLinux;
@@ -628,15 +629,296 @@ class ServerTest {
          Statement s = c.createStatement()) {
       boolean b = s.execute("create schema s");
       assertThat(b, is(false));
-      try {
-        boolean f = s.execute("create function if not exists s.t\n"
-                + "as 'org.apache.calcite.udf.TableFun.demoUdf'\n"
-                + "using jar 'file:/path/udf/udf-0.0.1-SNAPSHOT.jar'");
-        fail("expected error, got " + f);
-      } catch (SQLException e) {
-        assertThat(e.getMessage(),
-            containsString("CREATE FUNCTION is not supported"));
+
+      // Create a scalar function in schema "s"
+      b = s.execute("create function if not exists s.plus\n"
+          + "as 'org.apache.calcite.test.udf.PlusFunction'");
+      assertThat(b, is(false));
+
+      // IF NOT EXISTS on an existing function succeeds and does not
+      // replace the existing implementation
+      b = s.execute("create function if not exists s.plus\n"
+          + "as 'org.apache.calcite.test.udf.MinusFunction'");
+      assertThat(b, is(false));
+
+      // Creating an existing function without IF NOT EXISTS fails
+      final String err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.plus\n"
+              + "as 'org.apache.calcite.test.udf.MinusFunction'"))
+          .getMessage();
+      assertThat(err, containsString("Function 'PLUS' already exists"));
+
+      // The function can be called from SQL, and IF NOT EXISTS above did
+      // not change the implementation
+      try (ResultSet r = s.executeQuery("select s.plus(1, 2)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getInt(1), is(3));
+        assertThat(r.next(), is(false));
       }
+
+      // OR REPLACE swaps in the new implementation
+      b = s.execute("create or replace function s.plus\n"
+          + "as 'org.apache.calcite.test.udf.MinusFunction'");
+      assertThat(b, is(false));
+      try (ResultSet r = s.executeQuery("select s.plus(1, 2)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getInt(1), is(-1));
+        assertThat(r.next(), is(false));
+      }
+
+      // Drop the function; calling it afterwards fails
+      b = s.execute("drop function s.plus");
+      assertThat(b, is(false));
+      final String err2 =
+          assertThrows(SQLException.class,
+              () -> s.executeQuery("select s.plus(1, 2)")).getMessage();
+      assertThat(err2,
+          containsString("No match found for function signature"));
+    }
+  }
+
+  @Test void testCreateFunctionDefaultSchema() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      // Without a schema qualifier, the function is created in the
+      // default schema (the root schema for this connection)
+      boolean b = s.execute("create function my_plus\n"
+          + "as 'org.apache.calcite.test.udf.PlusFunction'");
+      assertThat(b, is(false));
+      try (ResultSet r = s.executeQuery("select my_plus(3, 4)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getInt(1), is(7));
+        assertThat(r.next(), is(false));
+      }
+      b = s.execute("drop function my_plus");
+      assertThat(b, is(false));
+    }
+  }
+
+  @Test void testCreateFunctionCaseSensitive() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s");
+      assertThat(b, is(false));
+      b = s.execute("create function s.\"MyPlus\"\n"
+          + "as 'org.apache.calcite.test.udf.PlusFunction'");
+      assertThat(b, is(false));
+      // Quoted reference with the same case resolves
+      try (ResultSet r = s.executeQuery("select s.\"MyPlus\"(1, 2)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getInt(1), is(3));
+        assertThat(r.next(), is(false));
+      }
+      // Unquoted reference is upper-cased and does not resolve
+      final String err =
+          assertThrows(SQLException.class,
+              () -> s.executeQuery("select s.myplus(1, 2)")).getMessage();
+      assertThat(err,
+          containsString("No match found for function signature"));
+      // DROP obeys the same case rules
+      final String err2 =
+          assertThrows(SQLException.class, () -> s.execute("drop function s.myplus")).getMessage();
+      assertThat(err2, containsString("Function 'MYPLUS' not found"));
+      b = s.execute("drop function s.\"MyPlus\"");
+      assertThat(b, is(false));
+    }
+  }
+
+  @Test void testCreateFunctionAggregate() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s");
+      assertThat(b, is(false));
+      b = s.execute("create function s.my_sum\n"
+          + "as 'org.apache.calcite.test.udf.SumAggregateFunction'");
+      assertThat(b, is(false));
+      try (ResultSet r =
+               s.executeQuery("select s.my_sum(x) from (values 1, 2, 3) as t(x)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getLong(1), is(6L));
+        assertThat(r.next(), is(false));
+      }
+      // A function with parameters can be dropped
+      b = s.execute("drop function s.my_sum");
+      assertThat(b, is(false));
+      final String err =
+          assertThrows(SQLException.class,
+              () -> s.executeQuery("select s.my_sum(x) from (values 1) as t(x)"))
+          .getMessage();
+      assertThat(err,
+          containsString("No match found for function signature"));
+      // DROP of a missing function fails; IF EXISTS makes it idempotent
+      final String err2 =
+          assertThrows(SQLException.class, () -> s.execute("drop function s.my_sum")).getMessage();
+      assertThat(err2, containsString("Function 'MY_SUM' not found"));
+      b = s.execute("drop function if exists s.my_sum");
+      assertThat(b, is(false));
+    }
+  }
+
+  @Test void testCreateFunctionTableFunction() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s");
+      assertThat(b, is(false));
+      b = s.execute("create function s.fib\n"
+          + "as 'org.apache.calcite.test.udf.FibonacciTableFunction'");
+      assertThat(b, is(false));
+      final List<Long> values = new ArrayList<>();
+      try (ResultSet r = s.executeQuery("select * from table(s.fib(10))")) {
+        while (r.next()) {
+          values.add(r.getLong(1));
+        }
+      }
+      assertThat(values, is(Arrays.asList(1L, 1L, 2L, 3L, 5L, 8L)));
+      b = s.execute("drop function s.fib");
+      assertThat(b, is(false));
+    }
+  }
+
+  @Test void testCreateFunctionTableMacro() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s");
+      assertThat(b, is(false));
+      b = s.execute("create function s.strs\n"
+          + "as 'org.apache.calcite.test.udf.StringsTableMacro'");
+      assertThat(b, is(false));
+      final List<String> values = new ArrayList<>();
+      try (ResultSet r = s.executeQuery("select * from table(s.strs())")) {
+        while (r.next()) {
+          values.add(r.getString(1));
+        }
+      }
+      assertThat(values, is(Arrays.asList("foo", "bar")));
+      b = s.execute("drop function s.strs");
+      assertThat(b, is(false));
+    }
+  }
+
+  @Test void testCreateFunctionNotShared() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s1");
+      assertThat(b, is(false));
+      b = s.execute("create schema s2");
+      assertThat(b, is(false));
+      b = s.execute("create function s1.plus\n"
+          + "as 'org.apache.calcite.test.udf.PlusFunction'");
+      assertThat(b, is(false));
+      try (ResultSet r = s.executeQuery("select s1.plus(1, 2)")) {
+        assertThat(r.next(), is(true));
+        assertThat(r.getInt(1), is(3));
+        assertThat(r.next(), is(false));
+      }
+      // The function is not visible in an unrelated schema
+      final String err =
+          assertThrows(SQLException.class,
+              () -> s.executeQuery("select s2.plus(1, 2)")).getMessage();
+      assertThat(err,
+          containsString("No match found for function signature"));
+      // Nor via an unqualified reference (default schema is the root)
+      final String err2 =
+          assertThrows(SQLException.class, () -> s.executeQuery("select plus(1, 2)")).getMessage();
+      assertThat(err2,
+          containsString("No match found for function signature"));
+    }
+    // The function is not visible from another connection
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      final String err =
+          assertThrows(SQLException.class,
+              () -> s.executeQuery("select s1.plus(1, 2)")).getMessage();
+      assertThat(err,
+          containsString("No match found for function signature"));
+    }
+  }
+
+  @Test void testCreateFunctionErrors() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      boolean b = s.execute("create schema s");
+      assertThat(b, is(false));
+
+      // Class does not exist
+      String err =
+          assertThrows(SQLException.class,
+              () -> s.execute("create function s.f as 'com.acme.DoesNotExist'"))
+          .getMessage();
+      assertThat(err, containsString("Class 'com.acme.DoesNotExist' not found"));
+      // The failed creation did not register anything
+      err =
+          assertThrows(SQLException.class, () -> s.execute("drop function s.f")).getMessage();
+      assertThat(err, containsString("Function 'F' not found"));
+
+      // Class has no usable method
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.NoMethodFunction'"))
+          .getMessage();
+      assertThat(
+          err, containsString("Class"
+          + " 'org.apache.calcite.test.udf.NoMethodFunction'"
+          + " has no usable method"));
+
+      // Class has an incomplete aggregate contract (init but no add)
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.InitOnlyFunction'"))
+          .getMessage();
+      assertThat(err, containsString("has no usable method"));
+
+      // Overloaded eval methods cannot be chosen between
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.AmbiguousFunction'"))
+          .getMessage();
+      assertThat(
+          err, containsString("Class"
+          + " 'org.apache.calcite.test.udf.AmbiguousFunction'"
+          + " contains more than one 'eval' method"));
+
+      // Non-static eval without a public zero-argument constructor
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.NoConstructorFunction'"))
+          .getMessage();
+      assertThat(
+          err, containsString("Cannot create function from class"
+          + " 'org.apache.calcite.test.udf.NoConstructorFunction'"));
+
+      // USING JAR, FILE and ARCHIVE are not supported
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.PlusFunction'\n"
+              + "using jar 'file:/tmp/udf/udf-0.0.1-SNAPSHOT.jar'"))
+          .getMessage();
+      assertThat(err, containsString("USING JAR is not supported"));
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.PlusFunction'\n"
+              + "using file '/tmp/udf.txt'"))
+          .getMessage();
+      assertThat(err, containsString("USING FILE is not supported"));
+      err =
+          assertThrows(
+              SQLException.class, () -> s.execute("create function s.f\n"
+              + "as 'org.apache.calcite.test.udf.PlusFunction'\n"
+              + "using archive '/tmp/udf.zip'"))
+          .getMessage();
+      assertThat(err, containsString("USING ARCHIVE is not supported"));
+
+      // None of the failures above registered a function
+      err =
+          assertThrows(SQLException.class, () -> s.execute("drop function s.f")).getMessage();
+      assertThat(err, containsString("Function 'F' not found"));
     }
   }
 

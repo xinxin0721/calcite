@@ -33,15 +33,22 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelDataTypeImpl;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.schema.ColumnStrategy;
 import org.apache.calcite.schema.Function;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaFactory;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.schema.TableFunction;
+import org.apache.calcite.schema.TableMacro;
 import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.Wrapper;
 import org.apache.calcite.schema.impl.AbstractSchema;
+import org.apache.calcite.schema.impl.AggregateFunctionImpl;
+import org.apache.calcite.schema.impl.ScalarFunctionImpl;
+import org.apache.calcite.schema.impl.TableFunctionImpl;
+import org.apache.calcite.schema.impl.TableMacroImpl;
 import org.apache.calcite.schema.impl.ViewTable;
 import org.apache.calcite.schema.impl.ViewTableMacro;
 import org.apache.calcite.sql.SqlCall;
@@ -64,6 +71,7 @@ import org.apache.calcite.sql.ddl.SqlCreateTable;
 import org.apache.calcite.sql.ddl.SqlCreateTableLike;
 import org.apache.calcite.sql.ddl.SqlCreateType;
 import org.apache.calcite.sql.ddl.SqlCreateView;
+import org.apache.calcite.sql.ddl.SqlDdlNodes;
 import org.apache.calcite.sql.ddl.SqlDropObject;
 import org.apache.calcite.sql.ddl.SqlDropSchema;
 import org.apache.calcite.sql.ddl.SqlTruncateTable;
@@ -93,6 +101,7 @@ import com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.io.Reader;
+import java.lang.reflect.Method;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -309,7 +318,178 @@ public class ServerDdlExecutor extends DdlExecutorImpl {
   /** Executes a {@code CREATE FUNCTION} command. */
   public void execute(SqlCreateFunction create,
       CalcitePrepare.Context context) {
-    throw new UnsupportedOperationException("CREATE FUNCTION is not supported");
+    final Pair<@Nullable CalciteSchema, String> pair =
+        schema(context, true, create.getName());
+    if (pair.left == null) {
+      throw SqlUtil.newContextException(create.getName().getParserPosition(),
+          RESOURCE.schemaNotFound(
+              String.join(".", Util.skipLast(create.getName().names))));
+    }
+    final CalciteSchema calciteSchema = pair.left;
+    final String functionName = pair.right;
+    final boolean existed =
+        !calciteSchema.plus().getFunctions(functionName).isEmpty();
+    if (existed) {
+      if (create.ifNotExists) {
+        return;
+      }
+      if (!create.getReplace()) {
+        throw SqlUtil.newContextException(create.getName().getParserPosition(),
+            RESOURCE.functionExists(functionName));
+      }
+    }
+    final String className =
+        (String) requireNonNull(value(create.getClassName()));
+    final Class<?> clazz = loadClass(create, className);
+    final Function function =
+        toFunction(clazz, className, create.getClassName().getParserPosition());
+    if (existed) {
+      // OR REPLACE: remove the old overloads only after the new
+      // implementation has been validated, so that a failed replacement
+      // does not leave a partially updated schema.
+      calciteSchema.removeFunction(functionName);
+    }
+    calciteSchema.plus().add(functionName, function);
+  }
+
+  /** Loads the class that implements a function. The USING clause is not
+   * supported: external resources cannot currently participate in class
+   * loading (code generated for query execution is compiled against the
+   * engine's own class loader), so each resource is rejected explicitly
+   * rather than silently ignored. */
+  private static Class<?> loadClass(SqlCreateFunction create,
+      String className) {
+    final SqlNodeList usingList = create.getUsingList();
+    if (!usingList.isEmpty()) {
+      final SqlLiteral typeLiteral = (SqlLiteral) usingList.get(0);
+      final SqlDdlNodes.FileType fileType =
+          (SqlDdlNodes.FileType) typeLiteral.getValue();
+      throw SqlUtil.newContextException(typeLiteral.getParserPosition(),
+          RESOURCE.usingResourceNotSupported(fileType.name()));
+    }
+    try {
+      return Class.forName(className);
+    } catch (ClassNotFoundException e) {
+      throw SqlUtil.newContextException(
+          create.getClassName().getParserPosition(),
+          RESOURCE.classNotFound(className));
+    } catch (LinkageError | SecurityException e) {
+      throw SqlUtil.newContextException(
+          create.getClassName().getParserPosition(),
+          RESOURCE.cannotLoadClass(className, String.valueOf(e.getMessage())));
+    }
+  }
+
+  /** Creates a {@link Function} from a class loaded for CREATE FUNCTION.
+   * Since the statement provides only a class name, the kind of function
+   * is determined by the methods of the class:
+   *
+   * <ul>
+   *   <li>If the class has {@code init} and {@code add} methods, it is an
+   *   aggregate function (see {@link AggregateFunctionImpl});
+   *   <li>otherwise, if the class has an {@code eval} method whose return
+   *   type is a {@link TranslatableTable}, it is a table macro
+   *   (see {@link TableMacroImpl});
+   *   <li>otherwise, if the class has an {@code eval} method whose return
+   *   type is a table, it is a table function
+   *   (see {@link TableFunctionImpl});
+   *   <li>otherwise, if the class has an {@code eval} method, it is a
+   *   scalar function (see {@link ScalarFunctionImpl}).
+   * </ul>
+   *
+   * <p>Each kind of method must be unique: overloaded {@code eval},
+   * {@code init} or {@code add} methods make the choice ambiguous and are
+   * rejected, as are classes with no usable method. */
+  private static Function toFunction(Class<?> clazz, String className,
+      SqlParserPos pos) {
+    final List<Method> initMethods = methodsNamed(clazz, "init");
+    final List<Method> addMethods = methodsNamed(clazz, "add");
+    if (!initMethods.isEmpty() || !addMethods.isEmpty()) {
+      if (initMethods.size() > 1) {
+        throw SqlUtil.newContextException(pos,
+            RESOURCE.ambiguousFunctionMethod(className, "init"));
+      }
+      if (addMethods.size() > 1) {
+        throw SqlUtil.newContextException(pos,
+            RESOURCE.ambiguousFunctionMethod(className, "add"));
+      }
+      if (initMethods.isEmpty() || addMethods.isEmpty()) {
+        throw SqlUtil.newContextException(pos,
+            RESOURCE.noUsableFunctionMethod(className));
+      }
+      try {
+        final AggregateFunctionImpl aggregateFunction =
+            AggregateFunctionImpl.create(clazz);
+        if (aggregateFunction == null) {
+          throw SqlUtil.newContextException(pos,
+              RESOURCE.noUsableFunctionMethod(className));
+        }
+        if (!aggregateFunction.isStatic
+            && !hasPublicZeroArgsConstructor(clazz)) {
+          throw SqlUtil.newContextException(pos,
+              RESOURCE.invalidFunctionClass(className,
+                  "class has non-static methods but no public"
+                      + " zero-argument constructor"));
+        }
+        return aggregateFunction;
+      } catch (CalciteContextException e) {
+        throw e;
+      } catch (RuntimeException e) {
+        throw SqlUtil.newContextException(pos,
+            RESOURCE.invalidFunctionClass(className,
+                String.valueOf(e.getMessage())));
+      }
+    }
+    final List<Method> evalMethods = methodsNamed(clazz, "eval");
+    if (evalMethods.isEmpty()) {
+      throw SqlUtil.newContextException(pos,
+          RESOURCE.noUsableFunctionMethod(className));
+    }
+    if (evalMethods.size() > 1) {
+      throw SqlUtil.newContextException(pos,
+          RESOURCE.ambiguousFunctionMethod(className, "eval"));
+    }
+    final Method evalMethod = evalMethods.get(0);
+    try {
+      final TableMacro tableMacro = TableMacroImpl.create(evalMethod);
+      if (tableMacro != null) {
+        return tableMacro;
+      }
+      final TableFunction tableFunction = TableFunctionImpl.create(evalMethod);
+      if (tableFunction != null) {
+        return tableFunction;
+      }
+      return ScalarFunctionImpl.create(evalMethod);
+    } catch (RuntimeException e) {
+      throw SqlUtil.newContextException(pos,
+          RESOURCE.invalidFunctionClass(className,
+              String.valueOf(e.getMessage())));
+    }
+  }
+
+  /** Returns the public, non-synthetic methods of a class with a given
+   * name. */
+  private static List<Method> methodsNamed(Class<?> clazz, String name) {
+    final List<Method> methods = new ArrayList<>();
+    for (Method method : clazz.getMethods()) {
+      if (method.getName().equals(name)
+          && !method.isBridge()
+          && !method.isSynthetic()) {
+        methods.add(method);
+      }
+    }
+    return methods;
+  }
+
+  /** Returns whether a class has a public constructor with zero
+   * arguments. */
+  private static boolean hasPublicZeroArgsConstructor(Class<?> clazz) {
+    try {
+      clazz.getConstructor();
+      return true;
+    } catch (NoSuchMethodException e) {
+      return false;
+    }
   }
 
   /** Executes {@code DROP FUNCTION}, {@code DROP TABLE},
