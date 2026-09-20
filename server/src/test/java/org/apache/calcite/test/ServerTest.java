@@ -36,10 +36,13 @@ import org.apache.calcite.sql.ddl.SqlDropFunction;
 import org.apache.calcite.sql.ddl.SqlDropMaterializedView;
 import org.apache.calcite.sql.ddl.SqlDropSchema;
 import org.apache.calcite.sql.ddl.SqlTruncateTable;
+import org.apache.calcite.udf.UdfFixture;
+import org.apache.calcite.udf.UdfJars;
 
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -48,6 +51,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Struct;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.apache.calcite.test.Matchers.isLinux;
@@ -623,22 +627,298 @@ class ServerTest {
     }
   }
 
-  @Test void testCreateFunction() throws Exception {
-    try (Connection c = connect();
-         Statement s = c.createStatement()) {
-      boolean b = s.execute("create schema s");
-      assertThat(b, is(false));
-      try {
-        boolean f = s.execute("create function if not exists s.t\n"
-                + "as 'org.apache.calcite.udf.TableFun.demoUdf'\n"
-                + "using jar 'file:/path/udf/udf-0.0.1-SNAPSHOT.jar'");
-        fail("expected error, got " + f);
-      } catch (SQLException e) {
-        assertThat(e.getMessage(),
-            containsString("CREATE FUNCTION is not supported"));
-      }
+  /** Asserts that executing {@code sql} throws an exception whose message
+   * contains {@code expected}. */
+  private static void assertFails(Statement s, String sql, String expected) {
+    try {
+      s.execute(sql);
+      fail("expected error for: " + sql);
+    } catch (SQLException e) {
+      assertThat(e.getMessage(), containsString(expected));
     }
   }
+
+  /** Asserts that a scalar query returns a single int value. */
+  private static void assertIntQuery(Statement s, String sql, int expected)
+      throws SQLException {
+    try (ResultSet r = s.executeQuery(sql)) {
+      assertThat(r.next(), is(true));
+      assertThat(r.getInt(1), is(expected));
+      assertThat(r.next(), is(false));
+    }
+  }
+
+  @Test void testCreateFunction() throws Exception {
+    // The JAR referenced by the original parser test does not exist; creating
+    // a function from it must report a class-loading error rather than claim
+    // that CREATE FUNCTION is unsupported.
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create schema s");
+      assertFails(s,
+          "create function if not exists s.t\n"
+              + "as 'org.apache.calcite.udf.MissingUdf'\n"
+              + "using jar 'file:/path/udf/udf-0.0.1-SNAPSHOT.jar'",
+          "Cannot load class 'org.apache.calcite.udf.MissingUdf'");
+    }
+  }
+
+  @Test void testCreateScalarFunctionAndCall() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(
+          s.execute("create function add_one as '"
+          + UdfFixture.AddOne.class.getName() + "'"), is(false));
+      assertIntQuery(s, "values add_one(41)", 42);
+      assertThat(s.execute("drop function add_one"), is(false));
+      assertFails(s, "values add_one(41)",
+          "No match found for function signature ADD_ONE");
+    }
+  }
+
+  @Test void testCreateScalarFunctionWithInstanceMethod() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(
+          s.execute("create function multiply_three as '"
+          + UdfFixture.MultiplyThree.class.getName() + "'"), is(false));
+      assertIntQuery(s, "values multiply_three(7)", 21);
+    }
+  }
+
+  @Test void testCreateAggregateFunctionAndCall() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create table t (i int not null)");
+      s.executeUpdate("insert into t values (1)");
+      s.executeUpdate("insert into t values (2)");
+      s.executeUpdate("insert into t values (3)");
+      assertThat(
+          s.execute("create function my_sum as '"
+          + UdfFixture.MyStaticSum.class.getName() + "'"), is(false));
+      assertIntQuery(s, "select my_sum(i) from t", 6);
+      assertThat(s.execute("drop function my_sum"), is(false));
+      assertFails(s, "select my_sum(i) from t",
+          "No match found for function signature MY_SUM");
+    }
+  }
+
+  @Test void testCreateTableFunctionAndCall() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(
+          s.execute("create function make_strings as '"
+          + UdfFixture.StringTableFunction.class.getName() + "'"), is(false));
+      // A table function with a parameter, exercised through a table
+      // function scan.
+      try (ResultSet r =
+          s.executeQuery("select s from table(make_strings('ab'))")) {
+        final List<String> values = new ArrayList<>();
+        while (r.next()) {
+          values.add(r.getString(1));
+        }
+        assertThat(values, is(Arrays.asList("ab", "abab")));
+      }
+      // Drop must also remove a function that has parameters.
+      assertThat(s.execute("drop function make_strings"), is(false));
+      assertFails(s, "select s from table(make_strings('ab'))",
+          "No match found for function signature MAKE_STRINGS");
+    }
+  }
+
+  @Test void testCreateTableMacroAndCall() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(
+          s.execute("create function make_values as '"
+          + UdfFixture.ValuesTableMacro.class.getName() + "'"), is(false));
+      assertIntQuery(s, "select v from table(make_values(10))", 10);
+      assertFails(s, "select v from table(make_values(10, 11))",
+          "No match found for function signature MAKE_VALUES");
+      assertThat(s.execute("drop function make_values"), is(false));
+    }
+  }
+
+  @Test void testCreateFunctionIfNotExists() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create function f as '"
+          + UdfFixture.AddOne.class.getName() + "'");
+      // IF NOT EXISTS succeeds but keeps the original registration.
+      assertThat(
+          s.execute("create function if not exists f as '"
+          + UdfFixture.AddTwo.class.getName() + "'"), is(false));
+      assertIntQuery(s, "values f(10)", 11);
+    }
+  }
+
+  @Test void testCreateFunctionDuplicate() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create function f as '"
+          + UdfFixture.AddOne.class.getName() + "'");
+      assertFails(s, "create function f as '"
+              + UdfFixture.AddTwo.class.getName() + "'",
+          "Function 'F' already exists");
+    }
+  }
+
+  @Test void testCreateOrReplaceFunction() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create function f as '"
+          + UdfFixture.AddOne.class.getName() + "'");
+      assertIntQuery(s, "values f(10)", 11);
+      assertThat(
+          s.execute("create or replace function f as '"
+          + UdfFixture.AddTwo.class.getName() + "'"), is(false));
+      assertIntQuery(s, "values f(10)", 12);
+      // The old overload set is gone, only the replacement remains.
+      s.execute("drop function f");
+      assertFails(s, "values f(10)",
+          "No match found for function signature F");
+    }
+  }
+
+  @Test void testCreateFunctionInQualifiedSchema() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      s.execute("create schema s1");
+      s.execute("create schema s2");
+      assertThat(
+          s.execute("create function s1.double_fn as '"
+          + UdfFixture.AddTwo.class.getName() + "'"), is(false));
+      assertIntQuery(s, "values s1.double_fn(5)", 7);
+      // The function must not leak into another schema.
+      assertFails(s, "values s2.double_fn(5)",
+          "No match found for function signature DOUBLE_FN");
+    }
+  }
+
+  @Test void testCreateFunctionDoesNotLeakAcrossConnections() throws Exception {
+    try (Connection c1 = connect();
+         Statement s1 = c1.createStatement();
+         Connection c2 = connect();
+         Statement s2 = c2.createStatement()) {
+      s1.execute("create function isolated as '"
+          + UdfFixture.AddOne.class.getName() + "'");
+      assertIntQuery(s1, "values isolated(1)", 2);
+      assertFails(s2, "values isolated(1)",
+          "No match found for function signature ISOLATED");
+    }
+  }
+
+  @Test void testCreateFunctionClassNotFound() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s,
+          "create function f as 'org.apache.calcite.udf.DoesNotExist'",
+          "Cannot load class 'org.apache.calcite.udf.DoesNotExist'"
+              + " for function 'F'");
+      // Nothing was registered after the failure.
+      assertFails(s, "values f(1)",
+          "No match found for function signature F");
+    }
+  }
+
+  @Test void testCreateFunctionInvalidClass() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s, "create function f as '"
+              + UdfFixture.NotAFunction.class.getName() + "'",
+          "is not a valid implementation of function 'F'");
+      assertFails(s, "values f(1)",
+          "No match found for function signature F");
+    }
+  }
+
+  @Test void testCreateFunctionNoDefaultConstructor() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s, "create function f as '"
+              + UdfFixture.NoDefaultConstructor.class.getName() + "'",
+          "is not a valid implementation of function 'F'");
+    }
+  }
+
+  @Test void testCreateFunctionAmbiguousMethod() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s, "create function f as '"
+              + UdfFixture.AmbiguousEval.class.getName() + "'",
+          "has 2 'eval' methods; exactly one is required");
+      assertFails(s, "values f(1)",
+          "No match found for function signature F");
+    }
+  }
+
+  @Test void testCreateFunctionUsingArchiveUnsupported() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s,
+          "create function f as '"
+              + UdfFixture.AddOne.class.getName()
+              + "' using archive 'file:/tmp/udf.tar'",
+          "Resource type 'ARCHIVE' is not supported in USING clause");
+    }
+  }
+
+  @Test void testCreateFunctionBadAggregate() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s, "create function f as '"
+              + UdfFixture.BadAggregate.class.getName() + "'",
+          "is not a valid implementation of function 'F'");
+    }
+  }
+
+  @Test void testCreateFunctionUsingJarUnsupportedFile() throws Exception {
+    // Even when a valid JAR is present, a later FILE resource is rejected.
+    final File jar = UdfJars.createJar(UdfFixture.AddOne.class);
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s,
+          "create function f as '" + UdfFixture.AddOne.class.getName()
+              + "' using jar '" + jar.toURI()
+              + "', file 'file:/tmp/udf.xml'",
+          "Resource type 'FILE' is not supported in USING clause");
+    } finally {
+      assertThat(jar.delete(), is(true));
+    }
+  }
+
+  @Test void testCreateFunctionUsingFileUnsupported() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertFails(s,
+          "create function f as '"
+              + UdfFixture.AddOne.class.getName()
+              + "' using file 'file:/tmp/udf.xml'",
+          "Resource type 'FILE' is not supported in USING clause");
+    }
+  }
+
+  @Test void testCreateFunctionUsingJar() throws Exception {
+    final File jar = UdfJars.createJar(UdfFixture.AddOne.class);
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(
+          s.execute("create function jar_fn as '"
+          + UdfFixture.AddOne.class.getName() + "' using jar '"
+          + jar.toURI() + "'"), is(false));
+      assertIntQuery(s, "values jar_fn(41)", 42);
+    } finally {
+      assertThat(jar.delete(), is(true));
+    }
+  }
+
+  @Test void testDropFunctionIfExistsIdempotent() throws Exception {
+    try (Connection c = connect();
+         Statement s = c.createStatement()) {
+      assertThat(s.execute("drop function if exists ghost"), is(false));
+    }
+  }
+
 
   @Test void testDropFunction() throws Exception {
     try (Connection c = connect();

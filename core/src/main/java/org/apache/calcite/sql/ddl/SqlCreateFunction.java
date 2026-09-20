@@ -95,6 +95,38 @@ public class SqlCreateFunction extends SqlCreate {
     }
   }
 
+  /** Returns the name of the function. */
+  public SqlIdentifier getName() {
+    return name;
+  }
+
+  /** Returns the literal that holds the implementation class name. */
+  public SqlNode classNameNode() {
+    return className;
+  }
+
+  /** Returns the parser position of the implementation class name. */
+  public SqlParserPos classNameNodePos() {
+    return className.getParserPosition();
+  }
+
+  /** Returns the entries of the USING clause, each a pair of resource type
+   * (FILE, JAR or ARCHIVE) and the resource URI literal. Empty if there is no
+   * USING clause. */
+  public List<Pair<SqlDdlNodes.FileType, SqlNode>> usingEntries() {
+    final ImmutableList.Builder<Pair<SqlDdlNodes.FileType, SqlNode>> b =
+        ImmutableList.builder();
+    @SuppressWarnings("unchecked")
+    final List<SqlLiteral> literals = (List) usingList;
+    for (Pair<SqlLiteral, SqlLiteral> pair : Util.pairs(literals)) {
+      b.add(
+          Pair.of(
+          pair.left.getValueAs(SqlDdlNodes.FileType.class),
+          (SqlNode) pair.right));
+    }
+    return b.build();
+  }
+
   @SuppressWarnings("unchecked")
   private List<Pair<SqlLiteral, SqlLiteral>> pairs() {
     return Util.pairs((List) usingList);

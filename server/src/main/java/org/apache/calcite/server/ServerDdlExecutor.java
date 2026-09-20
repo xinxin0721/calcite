@@ -33,15 +33,24 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelDataTypeImpl;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.runtime.CalciteContextException;
+import org.apache.calcite.schema.AggregateFunction;
 import org.apache.calcite.schema.ColumnStrategy;
 import org.apache.calcite.schema.Function;
+import org.apache.calcite.schema.ScalarFunction;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaFactory;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.schema.TableFunction;
+import org.apache.calcite.schema.TableMacro;
 import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.Wrapper;
 import org.apache.calcite.schema.impl.AbstractSchema;
+import org.apache.calcite.schema.impl.AggregateFunctionImpl;
+import org.apache.calcite.schema.impl.ScalarFunctionImpl;
+import org.apache.calcite.schema.impl.TableFunctionImpl;
+import org.apache.calcite.schema.impl.TableMacroImpl;
 import org.apache.calcite.schema.impl.ViewTable;
 import org.apache.calcite.schema.impl.ViewTableMacro;
 import org.apache.calcite.sql.SqlCall;
@@ -64,6 +73,7 @@ import org.apache.calcite.sql.ddl.SqlCreateTable;
 import org.apache.calcite.sql.ddl.SqlCreateTableLike;
 import org.apache.calcite.sql.ddl.SqlCreateType;
 import org.apache.calcite.sql.ddl.SqlCreateView;
+import org.apache.calcite.sql.ddl.SqlDdlNodes;
 import org.apache.calcite.sql.ddl.SqlDropObject;
 import org.apache.calcite.sql.ddl.SqlDropSchema;
 import org.apache.calcite.sql.ddl.SqlTruncateTable;
@@ -93,6 +103,10 @@ import com.google.common.collect.ImmutableList;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.io.Reader;
+import java.lang.reflect.Method;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -309,7 +323,233 @@ public class ServerDdlExecutor extends DdlExecutorImpl {
   /** Executes a {@code CREATE FUNCTION} command. */
   public void execute(SqlCreateFunction create,
       CalcitePrepare.Context context) {
-    throw new UnsupportedOperationException("CREATE FUNCTION is not supported");
+    final Pair<@Nullable CalciteSchema, String> pair =
+        schema(context, true, create.getName());
+    final CalciteSchema calciteSchema = pair.left;
+    if (calciteSchema == null) {
+      throw SqlUtil.newContextException(create.getName().getParserPosition(),
+          RESOURCE.schemaNotFound(
+              String.join(".", Util.skipLast(create.getName().names))));
+    }
+    final String functionName = pair.right;
+    final boolean caseSensitive = context.config().caseSensitive();
+    if (!calciteSchema.getFunctions(functionName, caseSensitive).isEmpty()) {
+      if (create.ifNotExists) {
+        return;
+      }
+      if (!create.getReplace()) {
+        throw SqlUtil.newContextException(create.getName().getParserPosition(),
+            RESOURCE.functionExists(functionName));
+      }
+    }
+    final String className =
+        requireNonNull((String) value(requireNonNull(create.classNameNode())),
+            "className");
+    final Function function =
+        resolveFunction(className, functionName, create);
+
+    // Commit only after the class has been loaded and the function has been
+    // fully resolved, so that a failure leaves no partial registration.
+    calciteSchema.removeFunction(functionName);
+    calciteSchema.plus().add(functionName, function);
+  }
+
+  /** Attaches a cause to a context exception and returns it. The resource
+   * exception created from an {@code ExInst} usually already references the
+   * underlying exception, in which case it is returned unchanged. */
+  private static CalciteContextException withCause(
+      CalciteContextException exception, Throwable cause) {
+    if (exception.getCause() == null) {
+      exception.initCause(cause);
+    }
+    return exception;
+  }
+
+  /** Loads the implementation class declared by a {@code CREATE FUNCTION}
+   * statement and resolves it to exactly one {@link Function} of a known
+   * kind.
+   *
+   * <p>Because the statement provides only a class name (no method name),
+   * the contract is the same one used for JSON model functions without a
+   * method name:
+   *
+   * <ul>
+   *   <li>a class with an {@code eval} method that returns a
+   *       {@link org.apache.calcite.schema.ScannableTable} or
+   *       {@link org.apache.calcite.schema.QueryableTable} becomes a
+   *       {@link TableFunction};
+   *   <li>otherwise a class with an {@code eval} method that returns a
+   *       {@link TranslatableTable} becomes a {@link TableMacro};
+   *   <li>otherwise a class with an {@code eval} method becomes a
+   *       {@link ScalarFunction};
+   *   <li>otherwise a class with {@code init} and {@code add} methods becomes
+   *       an {@link AggregateFunction}.
+   * </ul>
+   *
+   * <p>The relevant methods must each be unique: when a class declares
+   * several (non-bridge) methods with a required name, the method that would
+   * be used depends on the order methods are returned by reflection, so the
+   * class is rejected. Classes that match none of the contracts, cannot be
+   * loaded or instantiated, or use unsupported {@code USING} resources are
+   * rejected with a diagnostic {@link SqlValidatorException}. */
+  private static Function resolveFunction(String className,
+      String functionName, SqlCreateFunction create) {
+    final ClassLoader classLoader =
+        createClassLoader(className, functionName, create);
+    final Class<?> clazz;
+    try {
+      clazz = Class.forName(className, true, classLoader);
+    } catch (Throwable e) {
+      throw withCause(
+          SqlUtil.newContextException(create.classNameNodePos(),
+              RESOURCE.functionClassNotFound(className, functionName)),
+          e);
+    }
+    try {
+      // The list of public, non-bridge "eval" methods must contain 0 or 1
+      // element; more than one makes the selection ambiguous.
+      final List<Method> evalMethods = findMethods(clazz, "eval");
+      if (!evalMethods.isEmpty()) {
+        if (evalMethods.size() > 1) {
+          throw SqlUtil.newContextException(create.classNameNodePos(),
+              RESOURCE.ambiguousFunctionMethod(className, functionName,
+                  evalMethods.size(), "eval"));
+        }
+        final Method evalMethod = evalMethods.get(0);
+        final TableFunction tableFunction =
+            TableFunctionImpl.create(evalMethod);
+        if (tableFunction != null) {
+          return tableFunction;
+        }
+        final TableMacro tableMacro = TableMacroImpl.create(evalMethod);
+        if (tableMacro != null) {
+          return tableMacro;
+        }
+        return requireNonNull(ScalarFunctionImpl.create(evalMethod),
+            () -> "scalar function " + className);
+      }
+      final List<Method> initMethods = findMethods(clazz, "init");
+      final List<Method> addMethods = findMethods(clazz, "add");
+      if (initMethods.size() > 1) {
+        throw SqlUtil.newContextException(create.classNameNodePos(),
+            RESOURCE.ambiguousFunctionMethod(className, functionName,
+                initMethods.size(), "init"));
+      }
+      if (addMethods.size() > 1) {
+        throw SqlUtil.newContextException(create.classNameNodePos(),
+            RESOURCE.ambiguousFunctionMethod(className, functionName,
+                addMethods.size(), "add"));
+      }
+      final List<Method> resultMethods = findMethods(clazz, "result");
+      if (resultMethods.size() > 1) {
+        throw SqlUtil.newContextException(create.classNameNodePos(),
+            RESOURCE.ambiguousFunctionMethod(className, functionName,
+                resultMethods.size(), "result"));
+      }
+      if (initMethods.size() == 1 && addMethods.size() == 1) {
+        final AggregateFunction aggregateFunction =
+            AggregateFunctionImpl.create(clazz);
+        if (aggregateFunction != null) {
+          return aggregateFunction;
+        }
+      }
+      throw SqlUtil.newContextException(create.classNameNodePos(),
+          RESOURCE.functionInvalidClass(className, functionName));
+    } catch (CalciteContextException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      // Contract violation discovered while creating the function
+      // (for example a missing public default constructor or an "add"
+      // method whose first parameter is not the accumulator).
+      throw withCause(
+          SqlUtil.newContextException(create.classNameNodePos(),
+          RESOURCE.functionInvalidClass(className, functionName)), e);
+    }
+  }
+
+  /** Returns the public, non-bridge, non-synthetic methods of a class with a
+   * given name. Methods inherited from {@link Object} are ignored. */
+  private static List<Method> findMethods(Class<?> clazz, String name) {
+    final List<Method> methods = new ArrayList<>();
+    for (Method method : clazz.getMethods()) {
+      if (method.getName().equals(name)
+          && !method.isBridge()
+          && !method.isSynthetic()
+          && method.getDeclaringClass() != Object.class) {
+        methods.add(method);
+      }
+    }
+    return methods;
+  }
+
+  /** Creates a class loader that can see the JARs declared in the USING
+   * clause. FILE and ARCHIVE resources are not supported and are rejected
+   * at the position where they are declared. */
+  private static ClassLoader createClassLoader(String className,
+      String functionName, SqlCreateFunction create) {
+    final List<URL> urls = new ArrayList<>();
+    for (Pair<SqlDdlNodes.FileType, SqlNode> using : create.usingEntries()) {
+      final SqlDdlNodes.FileType fileType = using.left;
+      if (fileType != SqlDdlNodes.FileType.JAR) {
+        throw SqlUtil.newContextException(using.right.getParserPosition(),
+            RESOURCE.functionResourceTypeNotSupported(
+                fileType.name(), functionName));
+      }
+      final String uri =
+          requireNonNull((String) value(using.right), "using uri");
+      try {
+        final URL url;
+        if (uri.contains("://")) {
+          url = new java.net.URI(uri).toURL();
+        } else {
+          // A plain path (or one prefixed with "file:") is resolved against
+          // the current working directory.
+          final String path =
+              uri.startsWith("file:") ? uri.substring("file:".length()) : uri;
+          url = new java.io.File(path).toURI().toURL();
+        }
+        urls.add(url);
+      } catch (MalformedURLException | java.net.URISyntaxException e) {
+        throw withCause(
+            SqlUtil.newContextException(using.right.getParserPosition(),
+                RESOURCE.functionClassNotFound(className, functionName)),
+            e);
+      }
+    }
+    if (urls.isEmpty()) {
+      return ServerDdlExecutor.class.getClassLoader();
+    }
+    // A child-first loader makes classes packaged in the declared JARs
+    // visible, while Calcite and core JDK classes are delegated to the
+    // server loader so that function interfaces resolve to one identity.
+    final ClassLoader parent = ServerDdlExecutor.class.getClassLoader();
+    return new URLClassLoader(urls.toArray(new URL[0]), parent) {
+      @Override protected Class<?> loadClass(String name, boolean resolve)
+          throws ClassNotFoundException {
+        synchronized (getClassLoadingLock(name)) {
+          Class<?> c = findLoadedClass(name);
+          if (c == null) {
+            if (name.startsWith("java.")
+                || name.startsWith("jdk.")
+                || name.startsWith("javax.")
+                || name.startsWith("org.apache.calcite.")
+                || name.startsWith("com.google.common.")) {
+              c = super.loadClass(name, false);
+            } else {
+              try {
+                c = findClass(name);
+              } catch (ClassNotFoundException e) {
+                c = super.loadClass(name, false);
+              }
+            }
+          }
+          if (resolve) {
+            resolveClass(c);
+          }
+          return c;
+        }
+      }
+    };
   }
 
   /** Executes {@code DROP FUNCTION}, {@code DROP TABLE},
