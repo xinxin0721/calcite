@@ -20683,6 +20683,44 @@ LogicalProject(EMPNO=[$0])
 ]]>
     </Resource>
   </TestCase>
+  <TestCase name="testTopDownGeneralDecorrelateForSubqueryWithWindow">
+    <Resource name="sql">
+      <![CDATA[select empno from emp where sal > SOME(select rn from (select row_number() over (partition by deptno order by sal) rn from emp_b where emp_b.deptno = emp.deptno))]]>
+    </Resource>
+    <Resource name="planBefore">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[> SOME(CAST($5):BIGINT NOT NULL, {
+LogicalProject(RN=[ROW_NUMBER() OVER (PARTITION BY $7 ORDER BY $5)])
+  LogicalFilter(condition=[=($7, $cor0.DEPTNO)])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+})], variablesSet=[[$cor0]])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+]]>
+    </Resource>
+    <Resource name="planMid">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[$9])
+    LogicalConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{7}], condition=[>(CAST($5):BIGINT NOT NULL, $9)])
+      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+      LogicalProject(RN=[$10])
+        LogicalWindow(window#0=[window(partition {7} order by [5] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])
+          LogicalFilter(condition=[=($7, $cor0.DEPTNO)])
+            LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+]]>
+    </Resource>
+    <Resource name="planAfter">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalJoin(condition=[AND(>(CAST($5):BIGINT NOT NULL, $9), IS NOT DISTINCT FROM($7, $10))], joinType=[semi])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+    LogicalProject(RN=[$10], DEPTNO=[$7])
+      LogicalWindow(window#0=[window(partition {7} order by [5] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])
+        LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+]]>
+    </Resource>
+  </TestCase>
   <TestCase name="testTopDownGeneralDecorrelateForTwoLevelCorrelate">
     <Resource name="sql">
       <![CDATA[select empno from emp where exists(select * from emp_b where emp.ename = emp_b.ename and exists(select * from empnullables where emp.empno = empnullables.empno and emp_b.deptno = empnullables.deptno))]]>
@@ -20833,6 +20871,96 @@ LogicalProject(DEPTNO=[$7])
             LogicalAggregate(group=[{0, 1}])
               LogicalProject(ENAME=[$1], DEPTNO=[$7])
                 LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+]]>
+    </Resource>
+  </TestCase>
+  <TestCase name="testTopDownGeneralDecorrelateForWindowWithCorrelatedOperand">
+    <Resource name="sql">
+      <![CDATA[select empno from emp where 100 < SOME(select sum(emp_b.sal + emp.deptno) over (partition by emp_b.deptno) from emp_b)]]>
+    </Resource>
+    <Resource name="planBefore">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[< SOME(100, {
+LogicalProject(EXPR$0=[SUM(+($5, $cor0.DEPTNO)) OVER (PARTITION BY $7)])
+  LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+})], variablesSet=[[$cor0]])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+]]>
+    </Resource>
+    <Resource name="planMid">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[$9])
+    LogicalConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{7}], condition=[<(100, $9)])
+      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+      LogicalProject(EXPR$0=[$2])
+        LogicalWindow(window#0=[window(partition {0} aggs [SUM($1)])])
+          LogicalProject(DEPTNO=[$7], $1=[+($5, $cor0.DEPTNO)])
+            LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+]]>
+    </Resource>
+    <Resource name="planAfter">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalJoin(condition=[AND(<(100, $9), IS NOT DISTINCT FROM($7, $10))], joinType=[semi])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+    LogicalProject(EXPR$0=[$3], DEPTNO0=[$2])
+      LogicalWindow(window#0=[window(partition {0, 2} aggs [SUM($1)])])
+        LogicalProject(DEPTNO=[$7], $f1=[+($5, $10)], DEPTNO0=[$10])
+          LogicalJoin(condition=[true], joinType=[inner])
+            LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+            LogicalAggregate(group=[{0}])
+              LogicalProject(DEPTNO=[$7])
+                LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+]]>
+    </Resource>
+  </TestCase>
+  <TestCase name="testTopDownGeneralDecorrelateForWindowWithFieldReorder">
+    <Resource name="sql">
+      <![CDATA[select empno from emp where sal > SOME(select rn from (select row_number() over (order by t.c) rn from (select deptno, count(*) c from emp_b where emp_b.sal > emp.sal group by deptno) t))]]>
+    </Resource>
+    <Resource name="planBefore">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[> SOME(CAST($5):BIGINT NOT NULL, {
+LogicalProject(RN=[ROW_NUMBER() OVER (ORDER BY $1)])
+  LogicalAggregate(group=[{0}], C=[COUNT()])
+    LogicalProject(DEPTNO=[$7])
+      LogicalFilter(condition=[>($5, $cor0.SAL)])
+        LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+})], variablesSet=[[$cor0]])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+]]>
+    </Resource>
+    <Resource name="planMid">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalFilter(condition=[$9])
+    LogicalConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{5}], condition=[>(CAST($5):BIGINT NOT NULL, $9)])
+      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+      LogicalProject(RN=[$2])
+        LogicalWindow(window#0=[window(order by [1] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])
+          LogicalAggregate(group=[{0}], C=[COUNT()])
+            LogicalProject(DEPTNO=[$7])
+              LogicalFilter(condition=[>($5, $cor0.SAL)])
+                LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+]]>
+    </Resource>
+    <Resource name="planAfter">
+      <![CDATA[
+LogicalProject(EMPNO=[$0])
+  LogicalJoin(condition=[AND(>(CAST($5):BIGINT NOT NULL, $9), IS NOT DISTINCT FROM($5, $10))], joinType=[semi])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+    LogicalProject(RN=[$3], SAL0=[$1])
+      LogicalWindow(window#0=[window(partition {1} order by [2] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])
+        LogicalAggregate(group=[{0, 1}], C=[COUNT()])
+          LogicalProject(DEPTNO=[$7], SAL0=[$10])
+            LogicalJoin(condition=[>($5, $10)], joinType=[inner])
+              LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+              LogicalAggregate(group=[{0}])
+                LogicalProject(SAL=[$5])
+                  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
 ]]>
     </Resource>
   </TestCase>
@@ -22293,13 +22421,11 @@ LogicalProject(EMPNO=[$0])
     <Resource name="planAfter">
       <![CDATA[
 LogicalProject(EMPNO=[$0])
-  LogicalFilter(condition=[$9])
-    LogicalConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{7}], condition=[>($5, $9)])
-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
-      LogicalProject(EXPR$0=[CAST(/($10, $11)):INTEGER NOT NULL])
-        LogicalWindow(window#0=[window(partition {7} aggs [SUM($5), COUNT($5)])])
-          LogicalFilter(condition=[=($7, $cor0.DEPTNO)])
-            LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
+  LogicalJoin(condition=[AND(>($5, $9), IS NOT DISTINCT FROM($7, $10))], joinType=[semi])
+    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+    LogicalProject($f0=[CAST(/($10, $11)):INTEGER NOT NULL], DEPTNO=[$7])
+      LogicalWindow(window#0=[window(partition {7} aggs [SUM($5), COUNT($5)])])
+        LogicalTableScan(table=[[CATALOG, SALES, EMP_B]])
 ]]>
     </Resource>
   </TestCase>

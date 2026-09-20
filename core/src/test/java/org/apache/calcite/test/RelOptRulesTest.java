@@ -12225,6 +12225,66 @@ class RelOptRulesTest extends RelOptTestBase {
         .check();
   }
 
+  /** Tests that the top-down general decorrelator removes the correlation from a
+   * subquery that contains a {@link org.apache.calcite.rel.core.Window} relational
+   * node (created by {@link CoreRules#PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW}): the correlation is below
+   * the window, and the window keeps its own PARTITION BY and ORDER BY. After
+   * decorrelation there must be no Correlate and no correlated variable left, and
+   * the window must be partitioned by the free variables so that it is still
+   * evaluated once per outer-row binding. */
+  @Test void testTopDownGeneralDecorrelateForSubqueryWithWindow() {
+    final String sql = "select empno from emp where sal > SOME("
+        + "select rn from (select row_number() over (partition by deptno order by sal) rn "
+        + "from emp_b where emp_b.deptno = emp.deptno))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Tests that the top-down general decorrelator removes the correlation from a
+   * window whose aggregate call operand references the outer query. */
+  @Test void testTopDownGeneralDecorrelateForWindowWithCorrelatedOperand() {
+    final String sql = "select empno from emp where 100 < SOME("
+        + "select sum(emp_b.sal + emp.deptno) over (partition by emp_b.deptno) from emp_b)";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
+  /** Tests that the top-down general decorrelator removes the correlation from a
+   * subquery where the domain D is pushed down through an Aggregate below the
+   * Window, so that the fields of the window input are reordered. */
+  @Test void testTopDownGeneralDecorrelateForWindowWithFieldReorder() {
+    final String sql = "select empno from emp where sal > SOME("
+        + "select rn from (select row_number() over (order by t.c) rn "
+        + "from (select deptno, count(*) c from emp_b where emp_b.sal > emp.sal "
+        + "group by deptno) t))";
+
+    sql(sql)
+        .withRule(
+            CoreRules.FILTER_SUB_QUERY_TO_MARK_CORRELATE,
+            CoreRules.PROJECT_TO_LOGICAL_PROJECT_AND_WINDOW,
+            CoreRules.PROJECT_MERGE,
+            CoreRules.PROJECT_REMOVE)
+        .withLateDecorrelate(true)
+        .withTopDownGeneralDecorrelate(true)
+        .check();
+  }
+
   /** Test case of
    * <a href="https://issues.apache.org/jira/browse/CALCITE-7396">[CALCITE-7396]
    * PruneEmptyRules does not support LEFT_MARK JOIN</a>. */

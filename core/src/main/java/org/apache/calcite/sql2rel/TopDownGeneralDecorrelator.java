@@ -24,6 +24,8 @@ import org.apache.calcite.plan.Strong;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.rel.RelCollation;
+import org.apache.calcite.rel.RelCollations;
+import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
@@ -35,9 +37,12 @@ import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.SetOp;
 import org.apache.calcite.rel.core.Sort;
+import org.apache.calcite.rel.core.Window;
+import org.apache.calcite.rel.logical.LogicalWindow;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexFieldAccess;
@@ -46,6 +51,7 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexWindow;
+import org.apache.calcite.rex.RexWindowBound;
 import org.apache.calcite.rex.RexWindowBounds;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlKind;
@@ -402,6 +408,18 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
       RelOptUtil.VariableUsedVisitor variableUsedVisitor =
           new RelOptUtil.VariableUsedVisitor(null);
       rel.accept(variableUsedVisitor);
+      if (rel instanceof Window) {
+        // Window does not implement accept(RexShuttle), so its window bounds and
+        // aggregate call operands are visited explicitly.
+        Window window = (Window) rel;
+        for (Window.Group group : window.groups) {
+          group.lowerBound.accept(variableUsedVisitor);
+          group.upperBound.accept(variableUsedVisitor);
+          for (Window.RexWinAggCall aggCall : group.aggCalls) {
+            aggCall.accept(variableUsedVisitor);
+          }
+        }
+      }
       Set<CorrelationId> corrIdSet
           = corDefs.stream()
           .map(corDef -> corDef.corr)
@@ -674,6 +692,115 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
         = new UnnestedQuery(sort, newSort, inputInfo.corDefOutputs, inputInfo.oldToNewOutputs);
     mapRelToUnnestedQuery.put(sort, unnestedQuery);
     return newSort;
+  }
+
+  public RelNode unnestInternal(Window window, boolean allowEmptyOutputFromRewrite) {
+    RelNode newInput = unnest(window.getInput(), allowEmptyOutputFromRewrite);
+    UnnestedQuery inputInfo = requireNonNull(mapRelToUnnestedQuery.get(window.getInput()));
+    final int oldInputFieldCount = window.getInput().getRowType().getFieldCount();
+    final int newInputFieldCount = newInput.getRowType().getFieldCount();
+
+    // Rewrites correlated expressions and shifts input references in window bounds and
+    // aggregate call operands. References to the window's constants (whose index is
+    // greater than or equal to the input field count) are shifted by the number of
+    // fields that were appended to the input (i.e. the domain D), because the
+    // constants remain additional inputs of the new Window.
+    CorrelatedExprRewriter rewriter = new CorrelatedExprRewriter(inputInfo) {
+      @Override public RexNode visitInputRef(RexInputRef inputRef) {
+        if (inputRef.getIndex() >= oldInputFieldCount) {
+          return new RexInputRef(
+              inputRef.getIndex() - oldInputFieldCount + newInputFieldCount,
+              inputRef.getType());
+        }
+        return super.visitInputRef(inputRef);
+      }
+    };
+
+    List<Window.Group> newGroups = new ArrayList<>();
+    for (Window.Group group : window.groups) {
+      // Remap the partition keys and add the free variables (i.e. the attributes of
+      // the domain D) to them. Before decorrelation the window is evaluated once per
+      // outer-row binding; adding the free variables to the partition keys preserves
+      // this evaluation scope and prevents the window from being computed across
+      // different outer-row bindings. The existing PARTITION BY, ORDER BY and window
+      // frame are kept unchanged.
+      ImmutableBitSet.Builder newKeys = ImmutableBitSet.builder();
+      for (int key : group.keys) {
+        newKeys.set(requireNonNull(inputInfo.oldToNewOutputs.get(key)));
+      }
+      for (CorDef corDef : corDefs) {
+        newKeys.set(requireNonNull(inputInfo.corDefOutputs.get(corDef)));
+      }
+
+      List<RelFieldCollation> newOrderKeys = new ArrayList<>();
+      for (RelFieldCollation collation : group.orderKeys.getFieldCollations()) {
+        newOrderKeys.add(
+            new RelFieldCollation(
+                requireNonNull(inputInfo.oldToNewOutputs.get(collation.getFieldIndex())),
+                collation.getDirection(),
+                collation.nullDirection));
+      }
+
+      RexWindowBound newLowerBound = group.lowerBound.accept(rewriter);
+      RexWindowBound newUpperBound = group.upperBound.accept(rewriter);
+
+      List<Window.RexWinAggCall> newAggCalls = new ArrayList<>();
+      for (Window.RexWinAggCall aggCall : group.aggCalls) {
+        List<RexNode> newOperands = new ArrayList<>(rewriter.apply(aggCall.getOperands()));
+        newAggCalls.add(
+            new Window.RexWinAggCall(
+                aggCall.getParserPosition(),
+                (SqlAggFunction) aggCall.getOperator(),
+                aggCall.getType(),
+                newOperands,
+                aggCall.ordinal,
+                aggCall.distinct,
+                aggCall.ignoreNulls));
+      }
+      newGroups.add(
+          new Window.Group(
+              newKeys.build(),
+              group.isRows,
+              newLowerBound,
+              newUpperBound,
+              group.exclude,
+              RelCollations.of(newOrderKeys),
+              newAggCalls));
+    }
+
+    // The output of the new Window is the output of the new input (which carries the
+    // domain D) followed by the window function results, whose types are preserved.
+    List<RelDataTypeField> windowOutputFields =
+        window.getRowType().getFieldList()
+            .subList(oldInputFieldCount, window.getRowType().getFieldCount());
+    RelDataType newRowType =
+        builder.getTypeFactory().builder()
+            .addAll(newInput.getRowType().getFieldList())
+            .addAll(windowOutputFields)
+            .build();
+    RelNode newWindow =
+        LogicalWindow.create(
+            window.getTraitSet(),
+            window.getHints(),
+            newInput,
+            window.constants,
+            newRowType,
+            newGroups);
+
+    Map<Integer, Integer> oldToNewOutputs = new HashMap<>();
+    for (int i = 0; i < oldInputFieldCount; i++) {
+      oldToNewOutputs.put(i, requireNonNull(inputInfo.oldToNewOutputs.get(i)));
+    }
+    int windowOutputFieldCount = window.getRowType().getFieldCount() - oldInputFieldCount;
+    for (int i = 0; i < windowOutputFieldCount; i++) {
+      oldToNewOutputs.put(oldInputFieldCount + i, newInputFieldCount + i);
+    }
+    TreeMap<CorDef, Integer> corDefOutputs = new TreeMap<>();
+    corDefOutputs.putAll(inputInfo.corDefOutputs);
+    UnnestedQuery unnestedQuery =
+        new UnnestedQuery(window, newWindow, corDefOutputs, oldToNewOutputs);
+    mapRelToUnnestedQuery.put(window, unnestedQuery);
+    return newWindow;
   }
 
   public RelNode unnestInternal(Correlate correlate, boolean allowEmptyOutputFromRewrite) {
